@@ -3,12 +3,23 @@ import path from 'path';
 import readline from 'readline';
 dotenv.config({ path: path.join(import.meta.dirname, '../order-booking-automation/.env') });
 import { chromium } from 'playwright';
-import { fetchFilterAndExportDeliveries, updateInvoiceStatus } from './sheets.js';
+import { fetchFilterAndExportDeliveries, findRowByOrderId, updateInvoiceStatus } from './sheets.js';
 import { clickAndHighlight, injectVisualCursor } from '../shared-utils/visual-click.js';
 // Utility to sleep
 const wait = (ms) => new Promise(res => setTimeout(res, ms));
 import { analyzePage, attemptSelfHealing } from '../shared-utils/ai-utils.js';
 import fs from 'fs';
+import {
+    loadCache,
+    getEntry,
+    upsertEntry,
+    recordTransfer,
+    invalidate,
+    decrementPackaging,
+    isFresh,
+    normalizeProductName,
+    getDefaultTtlMinutes
+} from './barcodeCache.js';
 
 
 // Smart Click Helper: Tries multiple strategies to find and click an element
@@ -55,6 +66,27 @@ const recordAction = async (goal, selector, text) => {
     const args = process.argv.slice(2);
     let startRowIdx = -1;
     let limit = 0;
+    const noCache = args.includes('--no-cache');
+    const refreshCache = args.includes('--refresh-cache');
+    let cacheTtlOverride = null;
+    const ttlArgIdx = args.indexOf('--cache-ttl');
+    if (ttlArgIdx !== -1 && args[ttlArgIdx + 1]) {
+        const parsedTtl = Number(args[ttlArgIdx + 1]);
+        if (Number.isFinite(parsedTtl) && parsedTtl > 0) {
+            cacheTtlOverride = parsedTtl;
+        }
+    }
+    const activeTtlMin = cacheTtlOverride ?? getDefaultTtlMinutes();
+
+    if (!noCache) {
+        loadCache();
+        console.log(`🗄️ Barcode cache loaded (TTL: ${activeTtlMin} min${refreshCache ? ', --refresh-cache active' : ''}).`);
+    } else {
+        console.log("🚫 Barcode cache disabled (--no-cache).");
+    }
+
+    let cacheHits = 0;
+    let liveChecks = 0;
 
     // Support "--auto" flag for UI Triggered sessions
     if (args.includes('--auto')) {
@@ -81,7 +113,7 @@ const recordAction = async (goal, selector, text) => {
         console.log("📡 Fetching data from Google Sheets...");
         try {
             // Modified `fetchFilterAndExportDeliveries` specifically for Invoice
-            const data = await fetchFilterAndExportDeliveries();
+            const data = await fetchFilterAndExportDeliveries(startRowIdx);
             if (!data || data.length === 0) {
                 console.log("⚠️ No valid orders found in the Sheet to Invoice.");
                 return;
@@ -116,20 +148,63 @@ const recordAction = async (goal, selector, text) => {
     const page = await context.newPage();
     await injectVisualCursor(page);
 
+    let lastPageDialog = { message: '', at: 0 };
     page.on('dialog', async dialog => {
-        console.log(`💬 Page Alert/Dialog popup: "${dialog.message()}"`);
+        const msg = dialog.message();
+        lastPageDialog = { message: msg, at: Date.now() };
+        console.log(`💬 Page Alert/Dialog popup: "${msg}"`);
         await dialog.accept().catch(() => null);
     });
+
+    // Helper: poll a <select> until AJAX populates > 1 option
+    const waitForDropdownOptions = async (selectLoc, maxWaitMs = 4000, minOptions = 2) => {
+        const deadline = Date.now() + maxWaitMs;
+        while (Date.now() < deadline) {
+            try {
+                if (await selectLoc.count() > 0) {
+                    const count = await selectLoc.locator('option').count();
+                    if (count >= minOptions) {
+                        await wait(120); // brief settle for chained JS handlers
+                        return true;
+                    }
+                }
+            } catch (_) { }
+            await wait(150);
+        }
+        return false;
+    };
+
+    const waitForModalHidden = async (tab, maxWaitMs = 2500) => {
+        const deadline = Date.now() + maxWaitMs;
+        while (Date.now() < deadline) {
+            // Bootstrap 3 uses .modal.in, Bootstrap 4/5 uses .modal.show — check both + backdrop
+            const visibleModal = await tab.evaluate(() => {
+                const hasIn   = !!document.querySelector('.modal.in');
+                const hasShow = !!document.querySelector('.modal.show');
+                const hasBdp  = !!document.querySelector('.modal-backdrop');
+                return hasIn || hasShow || hasBdp ? 1 : 0;
+            }).catch(() => 0);
+            if (visibleModal === 0) return true;
+            await wait(150);
+        }
+        return false;
+    };
 
     let isLoggedIn = false;
 
     // Extracted Login Flow for Session Resiliency
     const ensureLogin = async () => {
-        if (isLoggedIn) return;
+        if (isLoggedIn) {
+            // Detect mid-run session timeout without wasting a round-trip
+            const loginVisible = await page.locator('input[name="username"]').count().catch(() => 0);
+            if (loginVisible === 0) return;
+            console.log("⚠️ Session expired mid-run. Re-authenticating...");
+            isLoggedIn = false;
+        }
 
         console.log("🚪 Forcing fresh session by hitting logout URL first...");
         await page.goto("https://kart.farm:8443/Farmkart/index.jsp?status=logout", { waitUntil: "domcontentloaded" });
-        await wait(2000);
+        await wait(1000);
 
         console.log("🔐 Checking login status...");
         await page.goto("https://kart.farm:8443/Farmkart/index.jsp", { waitUntil: "domcontentloaded" });
@@ -139,9 +214,9 @@ const recordAction = async (goal, selector, text) => {
             console.log("⌨️ Filling login credentials...");
             await page.fill('input[name="username"]', process.env.FARMKART_USERNAME);
             await page.fill('input[name="password"]', process.env.FARMKART_PASSWORD);
-            await wait(1000); // UI visual pause
+            await wait(400);
             await Promise.all([
-                page.waitForNavigation({ waitUntil: "domcontentloaded" }),
+                page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => null),
                 clickAndHighlight(page, 'button:has-text("Login")')
             ]);
             console.log("✅ Logged in successfully.");
@@ -154,19 +229,29 @@ const recordAction = async (goal, selector, text) => {
 
     await ensureLogin();
 
-    let inventoryTab = await context.newPage();
-    await injectVisualCursor(inventoryTab);
-    
-    inventoryTab.on('dialog', async dialog => {
-        console.log(`💬 Inventory Alert/Dialog popup: "${dialog.message()}"`);
-        await dialog.accept().catch(() => null);
-    });
+    // Lazy-open inventoryTab only when a live check is actually needed
+    let inventoryTab = null;
+    const ensureInventoryTab = async () => {
+        if (!inventoryTab || inventoryTab.isClosed()) {
+            console.log("🗂️ Opening Inventory Tab for live check...");
+            inventoryTab = await context.newPage();
+            await injectVisualCursor(inventoryTab);
 
-    await inventoryTab.goto("https://kart.farm:8443/Farmkart/inventoryList.jsp", { waitUntil: "domcontentloaded" });
+            inventoryTab.on('dialog', async dialog => {
+                console.log(`💬 Inventory Alert/Dialog popup: "${dialog.message()}"`);
+                await dialog.accept().catch(() => null);
+            });
+        }
+        await inventoryTab.bringToFront();
+        await inventoryTab.goto("https://kart.farm:8443/Farmkart/inventoryList.jsp", { waitUntil: "domcontentloaded" });
+        await inventoryTab.locator('input[type="search"], .dataTables_filter input, input[placeholder*="Search" i], input[aria-controls]').first()
+            .waitFor({ state: 'visible', timeout: 8000 }).catch(() => null);
+        return inventoryTab;
+    };
 
     // Function to handle automated stock transfer from other warehouses to Packaging
-    const performStockTransfer = async (tab, requiredQty, deficit, productName, sourceWarehouseName = null) => {
-        console.log(`🚀 Initiating Stock Transfer for "${productName}" (Deficit: ${deficit})...`);
+    const performStockTransfer = async (tab, requiredQty, transferQty, productName, sourceWarehouseName = null) => {
+        console.log(`🚀 Initiating Stock Transfer for "${productName}" (Transfer Qty: ${transferQty}, Source: ${sourceWarehouseName || 'auto'})...`);
 
         // Click "Product Transfer" button found on History/Inventory page
         const transferBtnSelector = 'button.btn-warning:has-text("Product Transfer"), a:has-text("Product Transfer")';
@@ -190,7 +275,6 @@ const recordAction = async (goal, selector, text) => {
             }
         }
 
-        await wait(2000);
         // Ensure form is actually rendered
         await tab.waitForSelector('select#fromWareHouse, select[name="fromWarehouse"], select#toWareHouse', { state: 'visible', timeout: 10000 }).catch(() => null);
 
@@ -198,26 +282,32 @@ const recordAction = async (goal, selector, text) => {
 
         // 1. Expiry & Batch
         const expirySelect = tab.locator('select#expiry, select[name="expiryDate"], select[id*="expiry"]').first();
+        const batchSelect = tab.locator('select#batchno, select[name="batchNo"], select[id*="batchNo"]').first();
+        const fromWHSelect = tab.locator('select#fromWareHouse, select[name="fromWarehouse"]').first();
+        const fromShelfSelect = tab.locator('select#fromShelfCode, select[name="fromShelfCode"]').first();
+        const toWHSelect = tab.locator('select#toWareHouse, select[name="toWarehouse"]').first();
+        const toShelfSelect = tab.locator('select#toShelfCode, select[name="toShelfCode"]').first();
+        const qtySelect = tab.locator('select#qty, select[name="qty"], select[name="strQty"]').first();
+
         if (await expirySelect.count() > 0 && await expirySelect.isVisible()) {
             console.log("👆 Selecting Expiry...");
+            await waitForDropdownOptions(expirySelect, 3000);
             await expirySelect.selectOption({ index: 1 }).catch(() => null);
-            await wait(1500); // 🕒 Wait for AJAX to populate Batch No
+            await waitForDropdownOptions(batchSelect, 3500);
         } else {
             console.log("⏭️ Expiry dropdown not found or visible. Skipping...");
         }
 
-        const batchSelect = tab.locator('select#batchno, select[name="batchNo"], select[id*="batchNo"]').first();
         if (await batchSelect.count() > 0 && await batchSelect.isVisible()) {
             console.log("👆 Selecting Batch No...");
             await batchSelect.selectOption({ index: 1 }).catch(() => null);
-            await wait(1500); // 🕒 Wait for AJAX to populate From WareHouse
+            await waitForDropdownOptions(fromWHSelect, 3500);
         } else {
             console.log("⏭️ Batch No dropdown not found or visible. Skipping...");
         }
 
         // 2. From Warehouse
         // **IMPORTANT:** Updated lowercase naming mismatch: user's HTML is "fromWareHouse"
-        const fromWHSelect = tab.locator('select#fromWareHouse, select[name="fromWarehouse"]').first();
         if (await fromWHSelect.count() > 0 && await fromWHSelect.isVisible()) {
             console.log("👆 Selecting From Warehouse...");
             if (sourceWarehouseName) {
@@ -235,19 +325,17 @@ const recordAction = async (goal, selector, text) => {
             } else {
                 await fromWHSelect.selectOption({ index: 1 }); // Usually Superstore
             }
-            await wait(1500); // 🕒 Wait for AJAX to populate From ShelfCode
+            await waitForDropdownOptions(fromShelfSelect, 3500);
         }
 
         // 3. From ShelfCode
-        const fromShelfSelect = tab.locator('select#fromShelfCode, select[name="fromShelfCode"]').first();
         if (await fromShelfSelect.count() > 0 && await fromShelfSelect.isVisible()) {
             console.log("👆 Selecting From Shelf Code...");
             await fromShelfSelect.selectOption({ index: 1 }).catch(() => null);
-            await wait(1500); // 🕒 Wait for AJAX to populate To WareHouse
+            await waitForDropdownOptions(toWHSelect, 3500);
         }
 
         // 4. To Warehouse (Packaging)
-        const toWHSelect = tab.locator('select#toWareHouse, select[name="toWarehouse"]').first();
         if (await toWHSelect.count() > 0 && await toWHSelect.isVisible()) {
             console.log("👆 Selecting To Warehouse (Packaging)...");
             const packagingValue = await toWHSelect.evaluate(sel => {
@@ -261,35 +349,57 @@ const recordAction = async (goal, selector, text) => {
                 console.log("⚠️ Packaging not found in dropdown. Selecting first available...");
                 await toWHSelect.selectOption({ index: 1 }); // Fallback
             }
-            await wait(1500); // 🕒 Wait for AJAX to populate To ShelfCode
+            await waitForDropdownOptions(toShelfSelect, 3500);
         }
 
         // 5. To ShelfCode
-        const toShelfSelect = tab.locator('select#toShelfCode, select[name="toShelfCode"]').first();
         if (await toShelfSelect.count() > 0 && await toShelfSelect.isVisible()) {
             console.log("👆 Selecting To Shelf Code...");
             await toShelfSelect.selectOption({ index: 1 }).catch(() => null);
-            await wait(1500); // 🕒 Wait for AJAX to populate Qty
+            await waitForDropdownOptions(qtySelect, 3500);
         }
 
-        // 6. Qty
-        const qtySelect = tab.locator('select#qty, select[name="qty"], select[name="strQty"]').first();
+        // 6. Qty — pick exact transferQty or closest available numeric option <= transferQty
+        let actualTransferredQty = transferQty;
         if (await qtySelect.count() > 0 && await qtySelect.isVisible()) {
-            console.log(`👆 Selecting Transfer Qty: ${deficit}...`);
-            try {
-                // Must ensure string coercion for exact matching
-                await qtySelect.selectOption({ label: String(deficit) });
-            } catch (e) {
-                console.log("⚠️ Exact Qty label not found in dropdown. Selecting first available (max)...");
+            console.log(`👆 Selecting Transfer Qty: ${transferQty}...`);
+            const chosen = await qtySelect.evaluate((sel, target) => {
+                const opts = Array.from(sel.options).map((o, idx) => ({
+                    idx,
+                    value: o.value,
+                    text: (o.text || '').trim(),
+                    num: parseInt((o.text || o.value || '').trim(), 10)
+                })).filter(o => o.idx > 0 || (Number.isFinite(o.num) && o.num > 0));
+
+                const exact = opts.find(o => o.num === target || o.text === String(target));
+                if (exact) return { value: exact.value, qty: exact.num || target, exact: true };
+
+                const numericOpts = opts.filter(o => Number.isFinite(o.num) && o.num > 0);
+                if (numericOpts.length > 0) {
+                    const leq = numericOpts.filter(o => o.num <= target).sort((a, b) => b.num - a.num);
+                    const best = leq[0] || numericOpts.sort((a, b) => b.num - a.num)[0];
+                    return { value: best.value, qty: best.num, exact: false };
+                }
+                return null;
+            }, transferQty);
+
+            if (chosen && chosen.value !== undefined) {
+                await qtySelect.selectOption(chosen.value).catch(() => null);
+                actualTransferredQty = chosen.qty;
+                if (!chosen.exact) {
+                    console.log(`⚠️ Exact Qty ${transferQty} not in batch dropdown; selected closest max available: ${actualTransferredQty}`);
+                }
+            } else {
+                console.log("⚠️ Could not parse numeric Qty options. Selecting index 1 fallback...");
                 await qtySelect.selectOption({ index: 1 }).catch(() => null);
             }
-            await wait(1000); // 🕒 Wait for JS handling of the select input, if any
+            await wait(250);
         } else {
             const qtyInput = tab.locator('input#qty, input[name="qty"], input[name="strQty"]').first();
             if (await qtyInput.count() > 0) {
-                console.log(`⌨️ Filling Transfer Qty input: ${deficit}...`);
-                await qtyInput.fill(String(deficit));
-                await wait(1000);
+                console.log(`⌨️ Filling Transfer Qty input: ${transferQty}...`);
+                await qtyInput.fill(String(transferQty));
+                await wait(250);
             }
         }
 
@@ -308,7 +418,7 @@ const recordAction = async (goal, selector, text) => {
             if (await addRequestBtn.count() > 0 && await addRequestBtn.isVisible()) {
                 console.log("⚠️ 'Add Request' button still visible. Trying direct click...");
                 await addRequestBtn.click().catch(() => null);
-                await wait(2000);
+                await wait(1200);
             }
         }
 
@@ -317,8 +427,7 @@ const recordAction = async (goal, selector, text) => {
         const actionBtnSelector = 'a[data-target="#ActionModel"], a.btn-primary:has-text("Action"), button:has-text("Action")';
         const actionBtnLoc = tab.locator(actionBtnSelector).first();
 
-        // Wait a bit for the page to fully structure its DataTables if present
-        await wait(2000);
+        await actionBtnLoc.waitFor({ state: 'visible', timeout: 8000 }).catch(() => null);
 
         if (await actionBtnLoc.count() > 0) {
             console.log("↔️ Scrolling table to ensure 'Action' button is visible...");
@@ -327,7 +436,7 @@ const recordAction = async (goal, selector, text) => {
                 const scrollWrappers = document.querySelectorAll('.dataTables_scrollBody, .table-responsive, table');
                 scrollWrappers.forEach(w => w.scrollLeft = w.scrollWidth);
             }).catch(() => null);
-            await wait(1000); // 🕒 Let UI settle after scroll
+            await wait(300);
 
             // First, try to extract batch number directly from the onclick attribute BEFORE clicking
             const onclickText = await actionBtnLoc.getAttribute('onclick').catch(() => "");
@@ -343,10 +452,9 @@ const recordAction = async (goal, selector, text) => {
             console.log("👆 Clicking 'Action' button forcefully...");
             // Use force:true to avoid interception by floating headers or table wrappers
             await actionBtnLoc.click({ force: true }).catch(async () => {
-                // Utter fallback if Playwright still fails
                 await tab.evaluate(btn => btn.click(), await actionBtnLoc.elementHandle());
             });
-            await wait(2000); // Wait for modal
+            await tab.locator('.modal-body, #ActionModel').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => null);
 
             if (!batchToScan) {
                 // Extract Batch No from modal text as fallback
@@ -389,17 +497,18 @@ const recordAction = async (goal, selector, text) => {
                 await tab.keyboard.press('Enter');
             }
 
-            await wait(2000);
+            await wait(600);
 
             const approveBtnSelector = 'button:has-text("Approve"), .btn-success:has-text("Approve")';
             await Promise.all([
-                tab.waitForNavigation({ waitUntil: "domcontentloaded" }).catch(() => null),
+                tab.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 10000 }).catch(() => null),
                 clickAndHighlight(tab, approveBtnSelector)
             ]);
-            console.log("✅ Transfer approved and completed.");
+            console.log(`✅ Transfer approved and completed (${actualTransferredQty} qty).`);
         } else {
             console.log("⚠️ Action button not found on Report page. Manual approval might be needed.");
         }
+        return actualTransferredQty;
     };
 
     let processed = 0;
@@ -530,6 +639,8 @@ const recordAction = async (goal, selector, text) => {
 
             console.log(`📦 Identified ${productCount} product(s) to process.`);
 
+            const orderProducts = [];
+
             // Loop through each product
             for (let i = 1; i <= productCount; i++) {
                 console.log(`\n-----------------------------------------`);
@@ -545,6 +656,27 @@ const recordAction = async (goal, selector, text) => {
                    });
                 });
 
+                const productId = await page.evaluate((idx) => {
+                    const candidates = [
+                        document.querySelector(`input[type="hidden"][id*="product"][id*="${idx}"]`),
+                        document.querySelector(`input[type="hidden"][name*="productId"][name*="${idx}"]`),
+                        document.querySelector(`input[id="prodId_${idx}"]`),
+                        document.querySelector(`input[name="prodId_${idx}"]`),
+                    ].filter(Boolean);
+                    for (const el of candidates) {
+                        const val = (el.value || '').trim();
+                        if (val && /^\d+$/.test(val)) return val;
+                    }
+                    const pEl = document.querySelector(`#productId_${idx}`);
+                    if (pEl) {
+                        const dataId = pEl.getAttribute('data-id') || pEl.getAttribute('data-product-id');
+                        if (dataId && /^\d+$/.test(dataId.trim())) return dataId.trim();
+                        const val = (pEl.value || '').trim();
+                        if (val && /^\d+$/.test(val)) return val;
+                    }
+                    return null;
+                }, i).catch(() => null);
+
                 const netQtyStr = await page.locator(`#netQty_${i}`).inputValue().catch(async () => {
                     return await page.locator(`text="Net Qty"`).locator('..').locator('input').nth(i-1).inputValue().catch(async () => {
                        const textInputs = page.locator('input[type="text"]');
@@ -554,429 +686,705 @@ const recordAction = async (goal, selector, text) => {
                 });
                 const netQty = parseFloat(netQtyStr) || 1.0;
 
-                console.log(`📌 Found Product [${i}]: "${productName}", Net Qty: ${netQty}`);
+                orderProducts.push({ productName, productId, netQty });
+                console.log(`📌 Found Product [${i}]: "${productName}"${productId ? ` (ID: ${productId})` : ''}, Net Qty: ${netQty}`);
 
-                await inventoryTab.bringToFront();
-                
-                // --- Tab Health Check ---
-                if (inventoryTab.isClosed()) {
-                    console.log("⚠️ Inventory Tab was closed. Recreating...");
-                    inventoryTab = await context.newPage();
-                    await injectVisualCursor(inventoryTab);
-                    
-                    inventoryTab.on('dialog', async dialog => {
-                        console.log(`💬 Inventory Alert/Dialog popup: "${dialog.message()}"`);
-                        await dialog.accept().catch(() => null);
-                    });
-                }
-                
-                // Ensure we are on the main inventory search page before starting a new search
-                await inventoryTab.goto("https://kart.farm:8443/Farmkart/inventoryList.jsp", { waitUntil: "domcontentloaded" });
-                await wait(2000);
+                const findExactInventoryRow = async (tab, targetName) => {
+                    const normalizedTarget = normalizeProductName(targetName);
+                    const deadline = Date.now() + 5000;
+                    while (Date.now() < deadline) {
+                        try {
+                            const rows = tab.locator('tbody tr');
+                            const rowCount = await rows.count();
+                            for (let rIdx = 0; rIdx < rowCount; rIdx++) {
+                                const cells = await rows.nth(rIdx).locator('td').allInnerTexts().catch(() => []);
+                                if (cells.some(c => normalizeProductName(c) === normalizedTarget)) {
+                                    return { matched: true, rowIndex: rIdx };
+                                }
+                            }
+                        } catch (_) { }
+                        await wait(200);
+                    }
+                    const fallbackCells = await tab.locator('tbody tr').first().locator('td').allInnerTexts().catch(() => []);
+                    console.log(`⚠️ Inventory search did not find exact match for "${targetName}" (first row cells: ${JSON.stringify(fallbackCells)}). Skipping cache write for safety.`);
+                    return { matched: false, rowIndex: 0 };
+                };
 
-                console.log(`⌨️ Searching for "${productName}" in Inventory...`);
-                // Farmkart data tables often use standard text inputs with an 'aria-controls' attribute or a specific wrapper class.
-                const searchInputLoc = inventoryTab.locator('input[type="search"], .dataTables_filter input, input[placeholder*="Search" i], input[aria-controls]').first();
-                await searchInputLoc.waitFor({ state: 'visible', timeout: 10000 }).catch(() => null);
-                // Use the FULL product name for better accuracy
-                await searchInputLoc.clear().catch(() => null);
-                await searchInputLoc.fill(productName);
+                const searchAndOpenHistory = async (tab, targetName) => {
+                    console.log(`⌨️ Searching for "${targetName}" in Inventory...`);
+                    const searchInputLoc = tab.locator('input[type="search"], .dataTables_filter input, input[placeholder*="Search" i], input[aria-controls]').first();
+                    await searchInputLoc.waitFor({ state: 'visible', timeout: 10000 }).catch(() => null);
+                    await searchInputLoc.clear().catch(() => null);
+                    await searchInputLoc.fill(targetName);
 
-                console.log("👆 Clicking 'Search' button...");
-                const searchBtnSelector = 'button:has-text("Search"), input[type="submit"][value="Search"], .btn-search, i.fa-search';
-                await inventoryTab.locator(searchBtnSelector).first().click({ force: true }).catch(() => null);
-                await wait(2500); // 🕒 Wait for DataTables sorting algorithm/server response
+                    console.log("👆 Clicking 'Search' button...");
+                    const searchBtnSelector = 'button:has-text("Search"), input[type="submit"][value="Search"], .btn-search, i.fa-search';
+                    await tab.locator(searchBtnSelector).first().click({ force: true }).catch(() => null);
+                    await wait(600);
 
-                console.log("👆 Clicking 'History' for the matched product...");
-                // Precise selector to avoid clicking header or multiple buttons
-                const historyBtnSelector = 'tbody tr td a:has-text("History"), tbody tr td button:has-text("History")';
-                const historyBtn = inventoryTab.locator(historyBtnSelector).first();
-                
-                if (await historyBtn.count() > 0) {
-                    await Promise.all([
-                        inventoryTab.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => null),
-                        historyBtn.click({ force: true })
-                    ]);
-                    console.log("✅ Navigation to History page initiated.");
-                } else {
-                    console.log("⚠️ 'History' button not found in results table. Attempting smart click fallback...");
-                    await smartClick(inventoryTab, historyBtnSelector, "History");
-                }
-                
-                // Wait for the new page content to load (Inventory Product Details)
-                await inventoryTab.waitForSelector('button:has-text("Stock Location"), .btn-primary:has-text("Stock Location")', { state: 'visible', timeout: 10000 }).catch(() => null);
-                await wait(2000); 
+                    const { matched, rowIndex } = await findExactInventoryRow(tab, targetName);
 
-                // ==========================================
-                // PHASE 2: STOCK VERIFICATION (PACKAGING)
-                // ==========================================
-                let stockSufficient = false;
-                while (!stockSufficient) {
-                    console.log("👆 Clicking 'Stock Location'...");
-                    await inventoryTab.bringToFront();
-                    await clickAndHighlight(inventoryTab, 'button:has-text("Stock Location"), a:has-text("Stock Location")');
-                    console.log("🔍 Extracting all warehouse quantities from modal (waiting for AJAX)...");
+                    console.log(`👆 Clicking 'History' on row ${rowIndex + 1}...`);
+                    const targetRow = tab.locator('tbody tr').nth(rowIndex);
+                    const historyBtn = targetRow.locator('td a:has-text("History"), td button:has-text("History")').first();
 
-                    const stockRows = await inventoryTab.evaluate(async () => {
-                        const waitInternal = (ms) => new Promise(r => setTimeout(r, ms));
-                        
-                        let rows = [];
-                        for (let attempt = 0; attempt < 12; attempt++) { // Wait up to 6 seconds
-                            const modal = document.querySelector('.modal-dialog, .modal-content, #StockLocationModel, .show.modal, .modal');
-                            if (modal) {
-                                const tables = Array.from(modal.querySelectorAll('table'));
-                                const stockTable = tables.find(t => 
-                                    t.innerText.toLowerCase().includes('packaging') || 
-                                    t.innerText.toLowerCase().includes('warehouse') ||
-                                    t.innerText.toLowerCase().includes('superstore')
-                                ) || tables[0];
-                                
-                                if (stockTable) {
-                                    const trs = Array.from(stockTable.querySelectorAll('tr'));
-                                    const dataRows = trs.filter(r => r.querySelectorAll('td').length >= 2);
-                                    if (dataRows.length > 0) {
-                                        const hasQty = dataRows.some(r => r.querySelectorAll('td')[1].innerText.trim().length > 0);
-                                        if (hasQty) {
-                                            rows = trs.map(r => {
-                                                const cells = Array.from(r.querySelectorAll('td, th'));
-                                                if (cells.length >= 2) {
-                                                    const warehouse = cells[0].innerText.trim();
-                                                    const qtyText = cells[1].innerText.trim();
-                                                    const qty = qtyText.replace(/[^\d]/g, '') || "0";
-                                                    if (warehouse.toLowerCase() === 'warehouse' || warehouse.toLowerCase() === 'location') return null;
-                                                    return { warehouse, qty };
-                                                }
-                                                return null;
-                                            }).filter(Boolean);
-                                            break;
+                    if (await historyBtn.count() > 0) {
+                        await Promise.all([
+                            tab.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => null),
+                            historyBtn.click({ force: true })
+                        ]);
+                        console.log("✅ Navigation to History page initiated.");
+                    } else {
+                        console.log("⚠️ 'History' button not found in matched row. Attempting smart click fallback...");
+                        await smartClick(tab, 'tbody tr td a:has-text("History"), tbody tr td button:has-text("History")', "History");
+                    }
+
+                    await tab.waitForSelector('button:has-text("Stock Location"), .btn-primary:has-text("Stock Location")', { state: 'visible', timeout: 10000 }).catch(() => null);
+                    await wait(400);
+                    return matched;
+                };
+
+                const closeStockModal = async (tab) => {
+                    await tab.bringToFront().catch(() => null);
+
+                    // Strategy 1: Direct JavaScript click — works regardless of Bootstrap version (.in vs .show)
+                    // and bypasses Playwright visibility checks that can get confused with Bootstrap 3 modals
+                    const clickedViaJS = await tab.evaluate(() => {
+                        // Find any visible modal (Bootstrap 3: .modal.in, Bootstrap 4/5: .modal.show)
+                        const modal = document.querySelector('.modal.in') || document.querySelector('.modal.show') || document.querySelector('.modal[style*="display: block"]') || document.querySelector('.modal[style*="display:block"]');
+                        if (!modal) return false;
+                        // Look for Cancel/Close button inside modal-footer or modal body
+                        const allBtns = Array.from(modal.querySelectorAll('button, a.btn, input[type="button"]'));
+                        const cancelBtn = allBtns.find(b => /cancel|close/i.test(b.textContent || b.value || ''));
+                        if (cancelBtn) {
+                            cancelBtn.click();
+                            return true;
+                        }
+                        // Fallback: try data-dismiss="modal" attribute (Bootstrap standard)
+                        const dismissBtn = modal.querySelector('[data-dismiss="modal"]');
+                        if (dismissBtn) {
+                            dismissBtn.click();
+                            return true;
+                        }
+                        return false;
+                    }).catch(() => false);
+
+                    if (clickedViaJS) {
+                        await waitForModalHidden(tab, 2500);
+                    }
+
+                    // Check if modal is still showing after JS click
+                    const stillOpen = await tab.evaluate(() => {
+                        return !!(document.querySelector('.modal.in') || document.querySelector('.modal.show') || document.querySelector('.modal-backdrop'));
+                    }).catch(() => false);
+
+                    if (stillOpen) {
+                        // Strategy 2: Escape key fallback
+                        console.log('⚠️ Modal still open after JS click — trying Escape key...');
+                        await tab.keyboard.press('Escape').catch(() => null);
+                        await waitForModalHidden(tab, 2000);
+                    }
+
+                    // Strategy 3: Remove backdrop via JS as last resort
+                    const stillOpenFinal = await tab.evaluate(() => {
+                        return !!(document.querySelector('.modal.in') || document.querySelector('.modal.show') || document.querySelector('.modal-backdrop'));
+                    }).catch(() => false);
+
+                    if (stillOpenFinal) {
+                        console.log('⚠️ Modal still open — force-removing backdrop via JS...');
+                        await tab.evaluate(() => {
+                            document.querySelectorAll('.modal-backdrop').forEach(el => el.remove());
+                            document.querySelectorAll('.modal.in, .modal.show').forEach(el => {
+                                el.classList.remove('in', 'show');
+                                el.style.display = 'none';
+                            });
+                            document.body.classList.remove('modal-open');
+                        }).catch(() => null);
+                        await wait(300);
+                    }
+                };
+
+                const extractAllPrintBarcodes = async (tab) => {
+                    const printLinks = tab.locator('tbody tr td a:has-text("PRINT HERE")');
+                    const count = await printLinks.count();
+                    const candidates = [];
+                    const seen = new Set();
+
+                    for (let idx = 0; idx < count; idx++) {
+                        const link = printLinks.nth(idx);
+                        const href = await link.getAttribute('href').catch(() => "") || "";
+                        const onclick = await link.getAttribute('onclick').catch(() => "") || "";
+                        const combined = `${href} ${onclick}`;
+                        const urlMatch = combined.match(/barcode=\*?([^'"*&\s)]+)\*?/i);
+                        if (urlMatch && urlMatch[1]) {
+                            const clean = decodeURIComponent(urlMatch[1]).replace(/\*/g, '').trim();
+                            if (clean.length >= 3 && !seen.has(clean)) {
+                                seen.add(clean);
+                                candidates.push(clean);
+                            }
+                        }
+                    }
+                    return candidates;
+                };
+
+                const runLivePhase2And3 = async ({ knownBarcode = null, forceRefreshBarcode = false, forceTransfer = false } = {}) => {
+                    await ensureInventoryTab();
+                    let isExactInventoryMatch = await searchAndOpenHistory(inventoryTab, productName);
+
+                    // ==========================================
+                    // PHASE 2: STOCK VERIFICATION (PACKAGING)
+                    // ==========================================
+                    let stockSufficient = false;
+                    let transferAttempts = 0;
+                    const maxTransferAttempts = 3;
+                    let pendingTransfer = null;
+                    let forceTransferPending = forceTransfer;
+                    let latestStockRows = [];
+
+                    while (!stockSufficient) {
+                        console.log("👆 Clicking 'Stock Location'...");
+                        await inventoryTab.bringToFront();
+                        await clickAndHighlight(inventoryTab, 'button:has-text("Stock Location"), a:has-text("Stock Location")');
+                        console.log("🔍 Extracting all warehouse quantities from modal (waiting for AJAX)...");
+
+                        const stockRows = await inventoryTab.evaluate(async () => {
+                            const waitInternal = (ms) => new Promise(r => setTimeout(r, ms));
+                            
+                            let rows = [];
+                            for (let attempt = 0; attempt < 24; attempt++) { // Wait up to 6 seconds (250ms poll)
+                                const modal = document.querySelector('.modal-dialog, .modal-content, #StockLocationModel, .show.modal, .modal');
+                                if (modal) {
+                                    const tables = Array.from(modal.querySelectorAll('table'));
+                                    const stockTable = tables.find(t => 
+                                        t.innerText.toLowerCase().includes('packaging') || 
+                                        t.innerText.toLowerCase().includes('warehouse') ||
+                                        t.innerText.toLowerCase().includes('superstore')
+                                    ) || tables[0];
+                                    
+                                    if (stockTable) {
+                                        const trs = Array.from(stockTable.querySelectorAll('tr'));
+                                        const dataRows = trs.filter(r => r.querySelectorAll('td').length >= 2);
+                                        if (dataRows.length > 0) {
+                                            const hasQty = dataRows.some(r => r.querySelectorAll('td')[1].innerText.trim().length > 0);
+                                            if (hasQty) {
+                                                rows = trs.map(r => {
+                                                    const cells = Array.from(r.querySelectorAll('td, th'));
+                                                    if (cells.length >= 2) {
+                                                        const warehouse = cells[0].innerText.trim();
+                                                        const qtyText = cells[1].innerText.trim();
+                                                        const qty = qtyText.replace(/[^\d]/g, '') || "0";
+                                                        if (warehouse.toLowerCase() === 'warehouse' || warehouse.toLowerCase() === 'location') return null;
+                                                        return { warehouse, qty };
+                                                    }
+                                                    return null;
+                                                }).filter(Boolean);
+                                                break;
+                                            }
                                         }
                                     }
                                 }
+                                await waitInternal(250);
                             }
-                            await waitInternal(500);
-                        }
-                        return rows;
-                    }).catch(async (err) => {
-                        console.log(`⚠️ Flexible extraction failed: ${err.message}.`);
-                        return [];
-                    });
-
-                    if (stockRows && stockRows.length > 0) {
-                        console.log("📊 LIVE STOCK OVERVIEW (All Locations):");
-                        stockRows.forEach(r => {
-                            console.log(`   📍 ${r.warehouse}: ${r.qty}`);
+                            return rows;
+                        }).catch(async (err) => {
+                            console.log(`⚠️ Flexible extraction failed: ${err.message}.`);
+                            return [];
                         });
-                    } else {
-                        console.log("⚠️ No stock data could be parsed from the popup table after waiting.");
-                    }
 
-                    // Find the "Packaging" row from our extracted data
-                    const packagingRow = (stockRows || []).find(r => r.warehouse.toLowerCase().includes('packaging'));
-                    const packagingQty = packagingRow ? (parseInt(packagingRow.qty, 10) || 0) : 0;
-                    const requiredQty = (parseFloat(netQty) || 1);
+                        latestStockRows = stockRows || [];
 
-                    console.log("-----------------------------------------");
-                    console.log(`📦 PACKAGING STATUS: ${packagingQty} available | ${requiredQty} required`);
-                    console.log("-----------------------------------------");
-
-                    if (packagingQty >= requiredQty) {
-                        console.log(`✅ Sufficient stock in Packaging (${packagingQty} >= ${requiredQty}).`);
-                        stockSufficient = true;
-                        
-                        // ALWAYS ensure the Stock Location popup is closed via "Cancel" to clear the backdrop
-                        console.log("❌ Ensuring Stock Location popup is closed (Cancel)...");
-                        await inventoryTab.bringToFront();
-                        const cancelBtnLoc = inventoryTab.locator('button:has-text("Cancel"), button.close, .modal-header .close, div.modal-footer button:has-text("Close")').filter({ visible: true }).first();
-                        if (await cancelBtnLoc.count() > 0) {
-                            await clickAndHighlight(inventoryTab, 'button:has-text("Cancel"), button.close, .modal-header .close, div.modal-footer button:has-text("Close")');
-                            await wait(1500);
-                        }
-                    } else {
-                        const deficit = requiredQty - packagingQty;
-                        console.log(`⚠️ INSUFFICIENT STOCK IN PACKAGING! Deficit: ${deficit} (${requiredQty} - ${packagingQty}).`);
-
-                        // Close Stock popup to perform transfer
-                        console.log("❌ Closing Stock popup to perform transfer...");
-                        await clickAndHighlight(inventoryTab, 'button:has-text("Cancel"), button.close, .modal-header .close').catch(() => null);
-                        await wait(1000);
-
-                        // Identify source warehouse with enough stock
-                        const validSources = (stockRows || []).filter(r => 
-                            !r.warehouse.toLowerCase().includes('packaging') && 
-                            parseInt(r.qty, 10) >= deficit
-                        );
-                        let sourceWarehouseName = null;
-                        if (validSources.length > 0) {
-                            sourceWarehouseName = validSources[0].warehouse;
-                            console.log(`🔍 Found Source Warehouse with sufficient stock: ${sourceWarehouseName} (${validSources[0].qty} available)`);
+                        if (latestStockRows.length > 0) {
+                            console.log("📊 LIVE STOCK OVERVIEW (All Locations):");
+                            latestStockRows.forEach(r => {
+                                console.log(`   📍 ${r.warehouse}: ${r.qty}`);
+                            });
                         } else {
-                            // If no single warehouse has enough, just find the one with the maximum stock as fallback
-                            const anySource = (stockRows || []).filter(r => !r.warehouse.toLowerCase().includes('packaging')).sort((a,b) => parseInt(b.qty,10) - parseInt(a.qty,10));
-                            if (anySource.length > 0) {
-                                sourceWarehouseName = anySource[0].warehouse;
-                                console.log(`⚠️ No single warehouse has enough stock. Attempting to use max stock warehouse: ${sourceWarehouseName} (${anySource[0].qty} available)`);
+                            console.log("⚠️ No stock data could be parsed from the popup table after waiting.");
+                        }
+
+                        // Find the "Packaging" row from our extracted data
+                        const packagingRow = latestStockRows.find(r => r.warehouse.toLowerCase().includes('packaging'));
+                        const packagingQty = packagingRow ? (parseInt(packagingRow.qty, 10) || 0) : 0;
+                        const requiredQty = (parseFloat(netQty) || 1);
+
+                        if (!noCache && isExactInventoryMatch && latestStockRows.length > 0) {
+                            const warehouses = latestStockRows.map(r => ({
+                                name: r.warehouse,
+                                qty: parseInt(r.qty, 10) || 0
+                            }));
+                            await upsertEntry(productName, {
+                                ...(productId ? { productId } : {}),
+                                packagingQty,
+                                warehouses,
+                                lastStockCheckAt: new Date().toISOString()
+                            }).catch(err => console.log(`⚠️ Cache stock save failed: ${err.message}`));
+                            console.log(`💾 SAVED stock cache: "${productName}" packaging=${packagingQty}`);
+
+                            if (pendingTransfer) {
+                                await recordTransfer(productName, {
+                                    ...pendingTransfer,
+                                    afterPackagingQty: packagingQty,
+                                }).catch(() => null);
+                                console.log(`📝 SAVED transfer log: ${pendingTransfer.transferredQty} qty (${pendingTransfer.fromWarehouse} -> Packaging, new Packaging=${packagingQty})`);
+                                pendingTransfer = null;
                             }
                         }
 
-                        // Perform the transfer
-                        await performStockTransfer(inventoryTab, requiredQty, deficit, productName, sourceWarehouseName);
+                        console.log("-----------------------------------------");
+                        console.log(`📦 PACKAGING STATUS: ${packagingQty} available | ${requiredQty} required`);
+                        console.log("-----------------------------------------");
 
-                        // Re-search the product after transfer to refresh context and buttons
-                        console.log(`⌨️ Re-searching for "${productName}" to refresh history...`);
-                        await inventoryTab.goto("https://kart.farm:8443/Farmkart/inventoryList.jsp", { waitUntil: "domcontentloaded" });
-                        await wait(2000);
-                        const searchInput = inventoryTab.locator('input[type="search"], .dataTables_filter input, input[placeholder*="Search" i]').first();
-                        await searchInput.fill(productName);
-                        await clickAndHighlight(inventoryTab, 'button:has-text("Search"), i.fa-search');
-                        await wait(2000);
-                        await Promise.all([
-                            inventoryTab.waitForNavigation({ waitUntil: "domcontentloaded" }),
-                            clickAndHighlight(inventoryTab, 'a:has-text("History")')
-                        ]);
-                        await wait(2000); // Ensure History page is stable
-                        console.log("🔄 Looping back to re-verify stock quantity...");
-                    }
-                }
+                        if (packagingQty >= requiredQty && !forceTransferPending) {
+                            console.log(`✅ Sufficient stock in Packaging (${packagingQty} >= ${requiredQty}).`);
+                            stockSufficient = true;
+                            
+                            console.log("❌ Ensuring Stock Location popup is closed (Cancel)...");
+                            await closeStockModal(inventoryTab);
+                        } else {
+                            if (transferAttempts >= maxTransferAttempts) {
+                                console.log(`❌ Max transfer attempts (${maxTransferAttempts}) reached for "${productName}". Stopping loop to avoid infinite transfer.`);
+                                await closeStockModal(inventoryTab);
+                                throw new Error(`STOCK_TRANSFER_LIMIT_REACHED (${packagingQty}/${requiredQty})`);
+                            }
 
-                // ==========================================
-                // PHASE 3: BARCODE EXTRACTION (VIA POPUP)
-                // ==========================================
-                console.log("🔍 Looking for 'PRINT HERE' for barcode extraction...");
-                await inventoryTab.bringToFront();
+                            const deficit = forceTransferPending
+                                ? Math.max(1, Math.ceil(requiredQty))
+                                : Math.max(1, Math.ceil(requiredQty - packagingQty));
+                            if (forceTransferPending) {
+                                console.log(`⚠️ Packaging batch verify failed despite ${packagingQty} shown. Forcing 50% fresh batch transfer from another warehouse...`);
+                            } else {
+                                console.log(`⚠️ INSUFFICIENT STOCK IN PACKAGING! Deficit: ${deficit} (${requiredQty} - ${packagingQty}).`);
+                            }
 
-                // Scroll to ensure the history table is rendered
-                await inventoryTab.evaluate(() => window.scrollTo(0, 0)); // Scroll to top first to find first link
-                await wait(1000);
+                            console.log("❌ Closing Stock popup to perform transfer...");
+                            await closeStockModal(inventoryTab);
 
-                // Use a precise selector for the first "PRINT HERE" in the table
-                // Usually it's an 'a' tag in a specific column
-                const printBtnSelector = 'tbody tr td a:has-text("PRINT HERE")';
-                const firstPrintBtn = inventoryTab.locator(printBtnSelector).first();
+                            // Identify source warehouse with enough stock (prefer single warehouse >= deficit, else max stock > 0)
+                            const nonPkgSources = latestStockRows
+                                .filter(r => !r.warehouse.toLowerCase().includes('packaging') && (parseInt(r.qty, 10) || 0) > 0)
+                                .sort((a, b) => parseInt(b.qty, 10) - parseInt(a.qty, 10));
 
-                if (await firstPrintBtn.count() === 0) {
-                    console.log("❌ CRITICAL: Could not find any 'PRINT HERE' link. The process for this product will be bypassed.");
-                    throw new Error("PRINT_BUTTON_MISSING");
-                }
+                            if (nonPkgSources.length === 0) {
+                                console.log(`❌ Out of stock across ALL warehouses for "${productName}". Cannot transfer.`);
+                                throw new Error(`OUT_OF_STOCK_ALL_WAREHOUSES (${productName})`);
+                            }
 
-                console.log("👆 Clicking the FIRST 'PRINT HERE' link and waiting for popup...");
-                let cleanBarcode = "";
-                
-                try {
-                    // Start waiting for the popup before clicking
-                    const [popup] = await Promise.all([
-                        context.waitForEvent('page', { timeout: 15000 }),
-                        firstPrintBtn.click({ force: true })
-                    ]);
+                            const validSources = nonPkgSources.filter(r => parseInt(r.qty, 10) >= deficit);
+                            const chosenSource = validSources.length > 0 ? validSources[0] : nonPkgSources[0];
+                            const sourceWarehouseName = chosenSource.warehouse;
+                            const sourceQty = parseInt(chosenSource.qty, 10) || 0;
 
-                    await popup.waitForLoadState("domcontentloaded");
-                    const popupUrl = popup.url();
-                    console.log(`🔗 Popup Opened: ${popupUrl}`);
+                            // 50% transfer rule: transfer 50% of source warehouse stock (minimum = deficit, capped at sourceQty)
+                            const fiftyPercentQty = Math.ceil(sourceQty * 0.5);
+                            const plannedTransferQty = Math.min(sourceQty, Math.max(deficit, fiftyPercentQty));
+                            console.log(`📦 50% Transfer Plan: source=${sourceWarehouseName} (${sourceQty}), deficit=${deficit}, 50%=${fiftyPercentQty} -> transferring ${plannedTransferQty}`);
 
-                    // Strategy A: Extract from URL
-                    const urlMatch = popupUrl.match(/barcode=\*?([^*&]+)\*?/);
-                    if (urlMatch && urlMatch[1]) {
-                        cleanBarcode = decodeURIComponent(urlMatch[1]).replace(/\*/g, '').trim();
-                    } else {
-                        // Strategy B: Extract from Page Text
-                        const bodyText = await popup.innerText('body').catch(() => "");
-                        const textMatch = bodyText.match(/\*?\s*([\d\w\s-]+)\s*\*?/);
-                        if (textMatch && textMatch[1]) {
-                           cleanBarcode = textMatch[1].replace(/\*/g, '').trim();
+                            transferAttempts++;
+                            forceTransferPending = false;
+                            const actualQty = await performStockTransfer(inventoryTab, requiredQty, plannedTransferQty, productName, sourceWarehouseName);
+
+                            pendingTransfer = {
+                                orderId,
+                                fromWarehouse: sourceWarehouseName,
+                                toWarehouse: 'Packaging',
+                                requestedQty: plannedTransferQty,
+                                transferredQty: actualQty || plannedTransferQty,
+                                beforePackagingQty: packagingQty,
+                            };
+
+                            // Re-search the product after transfer to refresh context and stock counts
+                            console.log(`⌨️ Re-searching for "${productName}" to verify updated Packaging stock...`);
+                            await inventoryTab.goto("https://kart.farm:8443/Farmkart/inventoryList.jsp", { waitUntil: "domcontentloaded" });
+                            isExactInventoryMatch = await searchAndOpenHistory(inventoryTab, productName);
+                            console.log("🔄 Looping back to re-verify stock quantity...");
                         }
                     }
 
-                    await popup.close().catch(() => null);
-                } catch (err) {
-                    console.log(`⚠️ Popup capture failed: ${err.message}. Checking existing pages...`);
-                    
-                    // Fallback: Check if the barcode page is already in open pages
-                    const pages = context.pages();
-                    let foundPage = null;
-                    for (const p of pages) {
-                        if (p.url().includes("barcode") || p.url().includes("barcodePrinter")) {
-                            foundPage = p;
+                    const hasOtherWarehouseStock = latestStockRows.some(
+                        r => !r.warehouse.toLowerCase().includes('packaging') && (parseInt(r.qty, 10) || 0) > 0
+                    );
+
+                    // Reuse valid cached barcode after stock check/transfer if not forcing refresh
+                    if (!forceRefreshBarcode && !refreshCache && !noCache && knownBarcode && knownBarcode.length >= 3) {
+                        console.log(`⚡ Reusing cached barcode after stock check/transfer: [${knownBarcode}]`);
+                        return {
+                            primaryBarcode: knownBarcode,
+                            candidateBarcodes: [knownBarcode],
+                            isExactInventoryMatch,
+                            hasOtherWarehouseStock
+                        };
+                    }
+
+                    // ==========================================
+                    // PHASE 3: BARCODE EXTRACTION (FAST HREF + POPUP FALLBACK)
+                    // ==========================================
+                    console.log("🔍 Looking for 'PRINT HERE' for barcode extraction...");
+                    await inventoryTab.bringToFront();
+                    await inventoryTab.evaluate(() => window.scrollTo(0, 0));
+
+                    const printBtnSelector = 'tbody tr td a:has-text("PRINT HERE")';
+                    const firstPrintBtn = inventoryTab.locator(printBtnSelector).first();
+
+                    if (await firstPrintBtn.count() === 0) {
+                        console.log("❌ CRITICAL: Could not find any 'PRINT HERE' link. The process for this product will be bypassed.");
+                        throw new Error("PRINT_BUTTON_MISSING");
+                    }
+
+                    // Fast strategy: extract ALL unique batch barcodes directly from href/onclick without 15s popup wait
+                    let candidateBarcodes = await extractAllPrintBarcodes(inventoryTab);
+                    let extractedBarcode = candidateBarcodes[0] || "";
+
+                    if (!extractedBarcode) {
+                        console.log("👆 No barcode in link attributes. Clicking 'PRINT HERE' and waiting for popup...");
+                        let openedPopup = null;
+                        try {
+                            const [popup] = await Promise.all([
+                                context.waitForEvent('page', { timeout: 10000 }),
+                                firstPrintBtn.click({ force: true })
+                            ]);
+                            openedPopup = popup;
+
+                            await popup.waitForLoadState("domcontentloaded");
+                            const popupUrl = popup.url();
+                            console.log(`🔗 Popup Opened: ${popupUrl}`);
+
+                            const urlMatch = popupUrl.match(/barcode=\*?([^*&]+)\*?/);
+                            if (urlMatch && urlMatch[1]) {
+                                extractedBarcode = decodeURIComponent(urlMatch[1]).replace(/\*/g, '').trim();
+                            } else {
+                                const bodyText = await popup.innerText('body').catch(() => "");
+                                const textMatch = bodyText.match(/\*?\s*([\d\w\s-]+)\s*\*?/);
+                                if (textMatch && textMatch[1]) {
+                                    extractedBarcode = textMatch[1].replace(/\*/g, '').trim();
+                                }
+                            }
+                        } catch (err) {
+                            console.log(`⚠️ Popup capture failed: ${err.message}. Checking existing pages...`);
+                            const pages = context.pages();
+                            for (const p of pages) {
+                                if (p.url().includes("barcode") || p.url().includes("barcodePrinter")) {
+                                    const popupUrl = p.url();
+                                    const urlMatch = popupUrl.match(/barcode=\*?([^*&]+)\*?/);
+                                    if (urlMatch && urlMatch[1]) {
+                                        extractedBarcode = decodeURIComponent(urlMatch[1]).replace(/\*/g, '').trim();
+                                    }
+                                    await p.close().catch(() => null);
+                                    break;
+                                }
+                            }
+                        } finally {
+                            if (openedPopup) {
+                                await openedPopup.close().catch(() => null);
+                            }
+                        }
+                        if (extractedBarcode && extractedBarcode.length >= 3) {
+                            candidateBarcodes = [extractedBarcode];
+                        }
+                    } else {
+                        console.log(`⚡ Instant barcode(s) from PRINT HERE href (${candidateBarcodes.length} unique): [${candidateBarcodes.join(', ')}]`);
+                    }
+
+                    if (!extractedBarcode || extractedBarcode.length < 3) {
+                        console.log("❌ Could not extract a valid barcode (too short or missing).");
+                        throw new Error("BARCODE_EXTRACTION_FAILED");
+                    }
+
+                    console.log(`🏷️ Clean Barcode successfully grabbed: [${extractedBarcode}]`);
+
+                    if (!noCache && isExactInventoryMatch) {
+                        await upsertEntry(productName, {
+                            ...(productId ? { productId } : {}),
+                            barcode: extractedBarcode,
+                            lastBarcodeAt: new Date().toISOString()
+                        }).catch(err => console.log(`⚠️ Cache barcode save failed: ${err.message}`));
+                        console.log(`💾 SAVED barcode cache: "${productName}" barcode=${extractedBarcode}`);
+                    }
+
+                    return {
+                        primaryBarcode: extractedBarcode,
+                        candidateBarcodes,
+                        isExactInventoryMatch,
+                        hasOtherWarehouseStock
+                    };
+                };
+
+                const runPhase4And5 = async (barcodeToUse, { failOnEmptyExpiry = false, expiryTimeoutMs = 12000 } = {}) => {
+                    // ==========================================
+                    // PHASE 4: VALIDATION & FORM ENTRY (FAST)
+                    // ==========================================
+                    console.log(`🔙 Filling barcode [${barcodeToUse}] on Invoice page for Product ${i}...`);
+                    await page.bringToFront();
+
+                    const barcodeSelectors = [
+                        `#batchno_${i}_1`,
+                        `input[name^="batchno_${i}"]`,
+                        `input[placeholder*="Scan Barcode"]`,
+                        `input[id*="batchno"]`
+                    ];
+
+                    let filledInput = null;
+                    for (const selector of barcodeSelectors) {
+                        const input = page.locator(selector).filter({ visible: true }).first();
+                        if (await input.count() > 0) {
+                            await input.scrollIntoViewIfNeeded().catch(() => null);
+                            await input.click({ force: true }).catch(() => null);
+                            await input.fill(barcodeToUse);
+                            await input.evaluate(el => {
+                                el.dispatchEvent(new Event('input', { bubbles: true }));
+                                el.dispatchEvent(new Event('change', { bubbles: true }));
+                                el.dispatchEvent(new Event('blur', { bubbles: true }));
+                            }).catch(() => null);
+                            filledInput = input;
                             break;
                         }
                     }
 
-                    if (foundPage) {
-                        console.log(`🎯 Found existing barcode page: ${foundPage.url()}`);
-                        const popupUrl = foundPage.url();
-                        const urlMatch = popupUrl.match(/barcode=\*?([^*&]+)\*?/);
-                        if (urlMatch && urlMatch[1]) {
-                            cleanBarcode = decodeURIComponent(urlMatch[1]).replace(/\*/g, '').trim();
-                        } else {
-                            const bodyText = await foundPage.innerText('body').catch(() => "");
-                            const textMatch = bodyText.match(/\*?\s*([\d\w\s-]+)\s*\*?/);
-                            if (textMatch && textMatch[1]) {
-                               cleanBarcode = textMatch[1].replace(/\*/g, '').trim();
-                            }
-                        }
-                        await foundPage.close().catch(() => null);
-                    } else {
-                        console.log("⚠️ No existing barcode page found. Trying direct attribute extraction...");
-                        const barcodeHref = await firstPrintBtn.getAttribute('href').catch(() => "");
-                        const urlMatch = barcodeHref ? barcodeHref.match(/barcode=\*?([^*&]+)\*?/) : null;
-                        if (urlMatch && urlMatch[1]) {
-                            cleanBarcode = decodeURIComponent(urlMatch[1]).replace(/\*/g, '').trim();
-                        }
-                    }
-                }
-
-                if (!cleanBarcode || cleanBarcode.length < 3) {
-                    console.log("❌ Could not extract a valid barcode (too short or missing).");
-                    throw new Error("BARCODE_EXTRACTION_FAILED");
-                }
-
-                console.log(`🏷️ Clean Barcode successfully grabbed: [${cleanBarcode}]`);
-
-                // ==========================================
-                // PHASE 4: VALIDATION & FORM ENTRY
-                // ==========================================
-                console.log("🔙 Returning to Invoice (Add Product Expiry) page...");
-                await page.bringToFront();
-                await wait(1000);
-
-                console.log(`⌨️ Typing barcode [${cleanBarcode}] into 'Scan Barcode' for Product ${i}...`);
-                await page.bringToFront();
-                await wait(1500); // Wait for page to be ready after switch
-
-                const barcodeSelectors = [
-                    `#batchno_${i}_1`,
-                    `input[name^="batchno_${i}"]`,
-                    `input[placeholder*="Scan Barcode"]`,
-                    `input[id*="batchno"]`
-                ];
-
-                let typed = false;
-                for (const selector of barcodeSelectors) {
-                    const input = page.locator(selector).first();
-                    if (await input.count() > 0 && await input.isVisible()) {
-                        await input.scrollIntoViewIfNeeded();
-                        await input.fill(cleanBarcode);
-                        
-                        await input.evaluate(el => {
+                    if (!filledInput) {
+                        console.log("⚠️ Could not find barcode input with specific selectors. Trying visible text input fallback...");
+                        const genericInput = page.locator('input[type="text"]:not([readonly])').filter({ visible: true }).nth(i - 1);
+                        await genericInput.waitFor({ state: 'visible', timeout: 4000 }).catch(() => null);
+                        await genericInput.click({ force: true }).catch(() => null);
+                        await genericInput.fill(barcodeToUse);
+                        await genericInput.evaluate(el => {
                             el.dispatchEvent(new Event('input', { bubbles: true }));
                             el.dispatchEvent(new Event('change', { bubbles: true }));
                         }).catch(() => null);
-                        
-                        // We avoid pressing Enter to prevent premature form submission
-                        await wait(1000); // 🕒 Wait a bit before hitting Verify
-                        typed = true;
-                        break;
+                        filledInput = genericInput;
                     }
-                }
 
-                if (!typed) {
-                    console.log("⚠️ Could not find barcode input with specific selectors. Trying first generic input in row...");
-                    const genericInput = page.locator('input[type="text"]:not([readonly])').nth(i - 1);
-                    await genericInput.fill(cleanBarcode);
+                    // Verify the barcode actually stuck in the input box before clicking Verify
+                    const currentVal = await filledInput.inputValue().catch(() => "");
+                    if (currentVal.trim() !== barcodeToUse.trim()) {
+                        console.log(`⚠️ Barcode input value mismatch ("${currentVal}" != "${barcodeToUse}"). Re-typing...`);
+                        await filledInput.fill('').catch(() => null);
+                        await filledInput.pressSequentially(barcodeToUse, { delay: 15 }).catch(() => null);
+                    }
+                    await wait(150);
+
+                    // ==========================================
+                    // PHASE 5: VERIFY, SELECT BATCH & MATCH QTY
+                    // ==========================================
+                    console.log(`👆 Clicking 'Verify' button for Product ${i}...`);
+                    const verifyClickAt = Date.now();
+                    const specificVerifyLoc = page.locator(`span[onclick*="verifyButton('${i}_1')"], span[onclick*="verifyButton('${i}_"], span#verify_${i}_1, button#verify_${i}_1`).filter({ visible: true });
                     
-                    await genericInput.evaluate(el => {
-                        el.dispatchEvent(new Event('input', { bubbles: true }));
-                        el.dispatchEvent(new Event('change', { bubbles: true }));
-                    }).catch(() => null);
-                    await wait(1000);
-                }
-
-                await wait(2000); // Wait for registration
-
-                console.log("✅ Barcode scanned and verified.");
-                // ==========================================
-                // PHASE 5: SELECT BATCH & MATCH QTY
-                // ==========================================
-                console.log(`👆 Clicking 'Verify' button for Product ${i}...`);
-                await page.bringToFront();
-
-                const specificVerifyLoc = page.locator(`span[onclick*="verifyButton('${i}_1')"], span[onclick*="verifyButton('${i}_"], span#verify_${i}_1, button#verify_${i}_1`).filter({ visible: true });
-                
-                if (await specificVerifyLoc.count() > 0) {
-                    console.log("👆 Found row-specific 'Verify' button. Clicking...");
-                    await specificVerifyLoc.first().click();
-                } else {
-                    console.log(`⚠️ Specific Verify button not found for product ${i}, attempting generic...`);
-                    const genericVerifyBtns = page.locator('span.btn-warning:has-text("Verify"), button.btn-warning:has-text("Verify"), a.btn-warning:has-text("Verify")').filter({ visible: true });
-                    if (await genericVerifyBtns.count() >= i) {
-                        console.log(`👆 Clicking the ${i}-th generic Verify button...`);
-                        await genericVerifyBtns.nth(i - 1).click();
-                    } else if (await genericVerifyBtns.count() > 0) {
-                        console.log("❌ Not enough visible Verify buttons found, clicking the last available one...");
-                        await genericVerifyBtns.last().click();
+                    if (await specificVerifyLoc.count() > 0) {
+                        await specificVerifyLoc.first().click();
                     } else {
-                        console.log("❌ Could not find ANY visible Verify button!");
-                    }
-                }
-
-                console.log("🕒 Waiting for AJAX content (Expiry, Shelf, Qty) to populate...");
-                const expirySelectLoc = page.locator(`#expiry_${i}_1, select[name^="expiry_${i}"]`).filter({ visible: true }).first();
-                
-                // Dynamically wait for the dropdown to actually receive options from AJAX
-                let ajaxPopulated = false;
-                for (let k = 0; k < 12; k++) { // wait up to 12 seconds
-                    if (await expirySelectLoc.count() > 0) {
-                        const optCount = await expirySelectLoc.locator('option').count().catch(() => 0);
-                        if (optCount > 1) {
-                            ajaxPopulated = true;
-                            break;
+                        console.log(`⚠️ Specific Verify button not found for product ${i}, attempting generic...`);
+                        const genericVerifyBtns = page.locator('span.btn-warning:has-text("Verify"), button.btn-warning:has-text("Verify"), a.btn-warning:has-text("Verify")').filter({ visible: true });
+                        if (await genericVerifyBtns.count() >= i) {
+                            await genericVerifyBtns.nth(i - 1).click();
+                        } else if (await genericVerifyBtns.count() > 0) {
+                            await genericVerifyBtns.last().click();
+                        } else {
+                            console.log("❌ Could not find ANY visible Verify button!");
+                            throw new Error("VERIFY_BUTTON_NOT_FOUND");
                         }
                     }
-                    await wait(1000);
-                }
 
-                if (!ajaxPopulated) {
-                    console.log("⚠️ Expiry options did NOT populate after 12s. Moving forward, but this might fail!");
-                } else {
+                    console.log("🕒 Waiting for AJAX content (Expiry, Shelf, Qty)...");
+                    const expirySelectLoc = page.locator(`#expiry_${i}_1, select[name^="expiry_${i}"]`).filter({ visible: true }).first();
+                    
+                    // Fast 200ms polling + early error alert / cleared-input detection
+                    let ajaxPopulated = false;
+                    const pollDeadline = Date.now() + expiryTimeoutMs;
+                    while (Date.now() < pollDeadline) {
+                        if (await expirySelectLoc.count() > 0) {
+                            const optCount = await expirySelectLoc.locator('option').count().catch(() => 0);
+                            if (optCount > 1) {
+                                ajaxPopulated = true;
+                                break;
+                            }
+                        }
+                        if (lastPageDialog.at >= verifyClickAt) {
+                            throw new Error(`VERIFY_ALERT: ${lastPageDialog.message}`);
+                        }
+                        // If Farmkart's Verify JS cleared the barcode input, fail fast instead of waiting 12s
+                        if (Date.now() - verifyClickAt > 1500) {
+                            const afterVerifyVal = await filledInput.inputValue().catch(() => barcodeToUse);
+                            if (!afterVerifyVal || afterVerifyVal.trim() === '') {
+                                throw new Error("VERIFY_CLEARED_BARCODE_INPUT");
+                            }
+                        }
+                        await wait(200);
+                    }
+
+                    if (!ajaxPopulated) {
+                        if (failOnEmptyExpiry) {
+                            throw new Error(`EXPIRY_DROPDOWN_TIMEOUT_${Math.round(expiryTimeoutMs / 1000)}S`);
+                        }
+                        throw new Error("VERIFY_FAILED_EXPIRY_NOT_POPULATED");
+                    }
+
                     console.log("✅ AJAX populated the dropdowns successfully.");
-                }
 
-                console.log("📝 Looking for Expiry and Shelf Code dropdowns...");
+                    const shelfCodeSelectLoc = page.locator(`#shelfCode_${i}_1, select[name^="shelfCode_${i}"]`).filter({ visible: true }).first();
+                    const qtySelectLoc = page.locator(`select#qty_${i}_1, select[name^="qty_${i}"]`).filter({ visible: true }).first();
+                    const qtyInputLoc = page.locator(`input#qty_${i}_1, input[name^="qty_${i}"], input[name="qty"], input[name="strQty"]`).filter({ visible: true }).first();
 
-                if (await expirySelectLoc.count() > 0) {
-                    console.log(`👆 Selecting first available Expiry batch for Product ${i}...`);
-                    await expirySelectLoc.selectOption({ index: 1 }, { timeout: 3000 }).catch(() => null);
-                    await wait(1000); // Wait for subsequent AJAX chains
-                }
+                    if (await expirySelectLoc.count() > 0) {
+                        console.log(`👆 Selecting first available Expiry batch for Product ${i}...`);
+                        await expirySelectLoc.selectOption({ index: 1 }, { timeout: 3000 }).catch(() => null);
+                        await waitForDropdownOptions(shelfCodeSelectLoc, 3000);
+                    }
 
-                // Select the first valid Shelf Code (index 1)
-                const shelfCodeSelectLoc = page.locator(`#shelfCode_${i}_1, select[name^="shelfCode_${i}"]`).filter({ visible: true }).first();
-                if (await shelfCodeSelectLoc.count() > 0) {
-                    console.log(`👆 Selecting first available Shelf Code for Product ${i}...`);
-                    await shelfCodeSelectLoc.selectOption({ index: 1 }, { timeout: 3000 }).catch(() => null);
-                    await wait(500);
-                }
+                    if (await shelfCodeSelectLoc.count() > 0) {
+                        console.log(`👆 Selecting first available Shelf Code for Product ${i}...`);
+                        await shelfCodeSelectLoc.selectOption({ index: 1 }, { timeout: 3000 }).catch(() => null);
+                        await waitForDropdownOptions(qtySelectLoc, 2500);
+                    }
 
-                console.log(`⌨️ Matching Qty Dropdown to Net Qty (${netQty})...`);
+                    console.log(`⌨️ Matching Qty Dropdown to Net Qty (${netQty})...`);
 
-                // Look for the quantity dropdown
-                const qtySelectLoc = page.locator(`select#qty_${i}_1, select[name^="qty_${i}"]`).filter({ visible: true }).first();
-                const qtyInputLoc = page.locator(`input#qty_${i}_1, input[name^="qty_${i}"], input[name="qty"], input[name="strQty"]`).filter({ visible: true }).first();
+                    if (await qtySelectLoc.count() > 0) {
+                        try {
+                            const targetQtyStr = String(netQty);
+                            const targetQtyIntStr = String(Math.floor(netQty));
 
-                if (await qtySelectLoc.count() > 0) {
-                    // Try strictly selecting the value equal to netQty, handling 1.0 vs 1
-                    try {
-                        const targetQtyStr = String(netQty);
-                        const targetQtyIntStr = String(Math.floor(netQty));
-
-                        // Try exact label or numeric integer label
-                        await qtySelectLoc.selectOption({ label: targetQtyStr }).catch(async () => {
-                            await qtySelectLoc.selectOption({ label: targetQtyIntStr }).catch(async () => {
-                                // Try values
-                                await qtySelectLoc.selectOption({ value: targetQtyStr }).catch(async () => {
-                                    await qtySelectLoc.selectOption({ value: targetQtyIntStr });
+                            await qtySelectLoc.selectOption({ label: targetQtyStr }).catch(async () => {
+                                await qtySelectLoc.selectOption({ label: targetQtyIntStr }).catch(async () => {
+                                    await qtySelectLoc.selectOption({ value: targetQtyStr }).catch(async () => {
+                                        await qtySelectLoc.selectOption({ value: targetQtyIntStr });
+                                    });
                                 });
                             });
-                        });
-                        console.log(`✅ Selected Qty Option: ${netQty}`);
-                    } catch (e) {
-                        console.log(`⚠️ Match for Qty '${netQty}' not found in Dropdown. Picking first available...`);
-                        await qtySelectLoc.selectOption({ index: 1 }).catch(() => null);
+                            console.log(`✅ Selected Qty Option: ${netQty}`);
+                        } catch (e) {
+                            if (failOnEmptyExpiry) {
+                                throw new Error(`CACHED_QTY_UNAVAILABLE (${netQty})`);
+                            }
+                            console.log(`⚠️ Match for Qty '${netQty}' not found in Dropdown. Picking first available...`);
+                            await qtySelectLoc.selectOption({ index: 1 }).catch(() => null);
+                        }
+                    } else if (await qtyInputLoc.count() > 0) {
+                        await qtyInputLoc.fill(String(netQty));
+                        console.log(`✅ Filled Text Qty: ${netQty}`);
+                    } else {
+                        console.log("⚠️ Could not find any Qty Dropdown or Input to match.");
                     }
-                } else if (await qtyInputLoc.count() > 0) {
-                    // Sometimes it's a text input
-                    await qtyInputLoc.fill(String(netQty));
-                    console.log(`✅ Filled Text Qty: ${netQty}`);
+                };
+
+                // Cache lookup before Phase 2
+                let cleanBarcode = "";
+                let candidateBarcodes = [];
+                let usedCache = false;
+                let knownCachedBarcode = null;
+                let liveResult = null;
+
+                if (noCache) {
+                    console.log(`🔍 CACHE MISS/STALE -> live check (--no-cache) for "${productName}"`);
+                    liveChecks++;
+                    liveResult = await runLivePhase2And3({ forceRefreshBarcode: true });
+                    cleanBarcode = liveResult.primaryBarcode;
+                    candidateBarcodes = liveResult.candidateBarcodes;
                 } else {
-                    console.log("⚠️ Could not find any Qty Dropdown or Input to match.");
+                    let cachedEntry = null;
+                    try {
+                        cachedEntry = getEntry(productName, productId);
+                    } catch (cacheErr) {
+                        console.log(`⚠️ Cache read error: ${cacheErr.message}. Falling back to live check.`);
+                    }
+
+                    const hasValidBarcode = cachedEntry && typeof cachedEntry.barcode === 'string' && cachedEntry.barcode.trim().length >= 3;
+                    if (hasValidBarcode) {
+                        knownCachedBarcode = cachedEntry.barcode.trim();
+                    }
+                    const fresh = cachedEntry ? isFresh(cachedEntry, activeTtlMin) : false;
+                    const cachedPkgQty = cachedEntry ? (Number(cachedEntry.packagingQty) || 0) : 0;
+                    const enoughStock = cachedEntry && cachedPkgQty >= netQty;
+
+                    if (cachedEntry && hasValidBarcode && !refreshCache && fresh && enoughStock) {
+                        usedCache = true;
+                        cleanBarcode = knownCachedBarcode;
+                        candidateBarcodes = [cleanBarcode];
+                        cacheHits++;
+                        await upsertEntry(productName, {
+                            hits: (Number(cachedEntry.hits) || 0) + 1
+                        }).catch(() => null);
+                        console.log(`⚡ CACHE HIT: ${productName} barcode=${cleanBarcode} packaging=${cachedPkgQty}`);
+                    } else {
+                        const reason = !cachedEntry || !hasValidBarcode
+                            ? 'MISS'
+                            : refreshCache
+                                ? 'STALE (--refresh-cache)'
+                                : !fresh
+                                    ? 'STALE (TTL expired)'
+                                    : `LOW STOCK (${cachedPkgQty} < ${netQty})`;
+                        console.log(`🔍 CACHE MISS/STALE -> live check [${reason}] for "${productName}"`);
+                        liveChecks++;
+                        liveResult = await runLivePhase2And3({
+                            knownBarcode: knownCachedBarcode,
+                            forceRefreshBarcode: refreshCache || !hasValidBarcode
+                        });
+                        cleanBarcode = liveResult.primaryBarcode;
+                        candidateBarcodes = liveResult.candidateBarcodes;
+                    }
+                }
+
+                // Helper to try all candidate barcodes on the invoice form
+                const tryCandidatesOnInvoice = async (candidates, exactMatchFlag) => {
+                    let lastErr = null;
+                    for (let idx = 0; idx < candidates.length && idx < 5; idx++) {
+                        const candidate = candidates[idx];
+                        const hasMore = idx < Math.min(candidates.length, 5) - 1;
+                        try {
+                            await runPhase4And5(candidate, {
+                                failOnEmptyExpiry: true,
+                                expiryTimeoutMs: hasMore ? 6000 : 9000
+                            });
+                            // Save the working barcode if it differs from the first candidate
+                            if (!noCache && exactMatchFlag && idx > 0) {
+                                await upsertEntry(productName, {
+                                    ...(productId ? { productId } : {}),
+                                    barcode: candidate,
+                                    lastBarcodeAt: new Date().toISOString()
+                                }).catch(() => null);
+                                console.log(`💾 SAVED working batch barcode: "${productName}" barcode=${candidate}`);
+                            }
+                            return true;
+                        } catch (err) {
+                            lastErr = err;
+                            console.log(`⚠️ Batch barcode [${candidate}] failed Verify (${err.message}).${hasMore ? ' Trying next batch barcode...' : ''}`);
+                        }
+                    }
+                    throw lastErr || new Error("VERIFY_FAILED_ALL_CANDIDATES");
+                };
+
+                if (usedCache || (knownCachedBarcode && !refreshCache && !noCache)) {
+                    try {
+                        await runPhase4And5(cleanBarcode, { failOnEmptyExpiry: true, expiryTimeoutMs: 8000 });
+                    } catch (cacheVerifyErr) {
+                        console.log(`⚠️ Verify/Qty failed with cached data for "${productName}" (${cacheVerifyErr.message}).`);
+                        console.log(`🗑️ CACHE INVALIDATED: "${productName}" -> falling back to full live check...`);
+                        if (usedCache && cacheHits > 0) cacheHits--;
+                        await invalidate(productName).catch(() => null);
+                        liveChecks++;
+                        liveResult = await runLivePhase2And3({ forceRefreshBarcode: true });
+                        try {
+                            await tryCandidatesOnInvoice(liveResult.candidateBarcodes, liveResult.isExactInventoryMatch);
+                        } catch (liveCandidateErr) {
+                            if (liveResult.hasOtherWarehouseStock) {
+                                console.log(`⚠️ None of the existing Packaging batches verified (${liveCandidateErr.message}). Forcing 50% transfer from other warehouse...`);
+                                const transferRes = await runLivePhase2And3({ forceRefreshBarcode: true, forceTransfer: true });
+                                await tryCandidatesOnInvoice(transferRes.candidateBarcodes, transferRes.isExactInventoryMatch);
+                            } else {
+                                throw liveCandidateErr;
+                            }
+                        }
+                    }
+                } else {
+                    try {
+                        await tryCandidatesOnInvoice(candidateBarcodes, liveResult?.isExactInventoryMatch ?? false);
+                    } catch (liveErr) {
+                        if (liveResult?.hasOtherWarehouseStock) {
+                            console.log(`⚠️ None of the existing Packaging batches verified (${liveErr.message}). Forcing 50% transfer from other warehouse...`);
+                            const transferRes = await runLivePhase2And3({ forceRefreshBarcode: true, forceTransfer: true });
+                            await tryCandidatesOnInvoice(transferRes.candidateBarcodes, transferRes.isExactInventoryMatch);
+                        } else {
+                            throw liveErr;
+                        }
+                    }
                 }
 
                 console.log(`✅ Product ${i} processing completed.`);
@@ -988,7 +1396,7 @@ const recordAction = async (goal, selector, text) => {
             await page.bringToFront();
             const generateBtnSelector = 'button[type="submit"]:has-text("Generate Invoice"), button.btn-primary:has-text("Generate Invoice")';
             await Promise.all([
-                page.waitForNavigation({ waitUntil: "domcontentloaded" }).catch(() => null),
+                page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 12000 }).catch(() => null),
                 clickAndHighlight(page, generateBtnSelector)
             ]);
 
@@ -996,10 +1404,30 @@ const recordAction = async (goal, selector, text) => {
             await recordAction("generate_invoice", generateBtnSelector, "Generate Invoice");
             processed++;
 
-            // UPDATE GOOGLE SHEET STATUS
-            if (o.sheetRow) {
-                console.log(`📡 Updating Google Sheet status for Row ${o.sheetRow}...`);
-                await updateInvoiceStatus(o.sheetRow);
+            // UPDATE GOOGLE SHEET STATUS (also supports manual Order ID mode via lookup)
+            let targetSheetRow = o.sheetRow;
+            if (!targetSheetRow && orderId) {
+                console.log(`🔍 Looking up Sheet Row for Order ID ${orderId} in Delivery_Tracker...`);
+                const matchedRow = await findRowByOrderId(orderId);
+                if (matchedRow) {
+                    targetSheetRow = matchedRow.sheetRow;
+                    console.log(`📌 Found Order ID ${orderId} at Row ${targetSheetRow} (Col B: "${matchedRow.colB}")`);
+                }
+            }
+
+            if (targetSheetRow) {
+                console.log(`📡 Updating Google Sheet status for Row ${targetSheetRow}...`);
+                await updateInvoiceStatus(targetSheetRow, orderId);
+            } else {
+                console.log(`⚠️ Could not find Order ID ${orderId} in Delivery_Tracker Col C; Col B not updated.`);
+            }
+
+            if (!noCache) {
+                for (const prod of orderProducts) {
+                    await decrementPackaging(prod.productName, prod.netQty).catch(err =>
+                        console.log(`⚠️ Cache decrementPackaging failed for "${prod.productName}": ${err.message}`)
+                    );
+                }
             }
 
             // Wait briefly before safely closing the invoice tab to prep for the next order
@@ -1011,6 +1439,14 @@ const recordAction = async (goal, selector, text) => {
             
             if (retryCount < maxRetries) {
                 console.log(`🤖 AI Recovery Attempt ${retryCount + 1}... Examining page for blockers.`);
+                const loginNeeded = await page.locator('input[name="username"]').count().catch(() => 0);
+                if (loginNeeded > 0) {
+                    console.log("🔐 Session expired detected during error recovery. Re-logging in...");
+                    isLoggedIn = false;
+                    await ensureLogin().catch(() => null);
+                    retryCount++;
+                    continue;
+                }
                 const recovered = await attemptSelfHealing(page, "general_recovery");
                 if (recovered) {
                     console.log("✅ AI healed the page! Retrying the process...");
@@ -1026,7 +1462,12 @@ const recordAction = async (goal, selector, text) => {
         }
     }
 
-    console.log("\n🎉 Invoice generation automation finished.");
+    const savedSeconds = cacheHits * 15;
+    const approxTimeSaved = savedSeconds >= 60
+        ? `${Math.floor(savedSeconds / 60)}m ${savedSeconds % 60}s`
+        : `${savedSeconds}s`;
+    console.log(`\nCache hits: ${cacheHits}, live checks: ${liveChecks}, approx time saved: ${approxTimeSaved}`);
+    console.log("🎉 Invoice generation automation finished.");
 
     // Hold browser open if not auto
     if (startRowIdx === -1) {

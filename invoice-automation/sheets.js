@@ -16,12 +16,14 @@ const sheets = google.sheets({ version: 'v4', auth });
 /**
  * Fetch data specifically from "Delivery_Tracker" tab
  * We want records where Col B is Empty and Col C (Order ID) is purely numbers.
+ * @param {number} [startRow=2] - 1-based sheet row to start reading from
  */
-export async function fetchFilterAndExportDeliveries() {
+export async function fetchFilterAndExportDeliveries(startRow = 2) {
     try {
+        const effectiveStart = Number.isFinite(startRow) && startRow > 1 ? startRow : 2;
         const response = await sheets.spreadsheets.values.get({
             spreadsheetId: SPREADSHEET_ID,
-            range: 'Delivery_Tracker!A:C',
+            range: `'Delivery_Tracker'!A${effectiveStart}:C`,
         });
 
         const rows = response.data.values;
@@ -32,8 +34,7 @@ export async function fetchFilterAndExportDeliveries() {
 
         const validOrders = [];
 
-        // Start from row 2 (index 1) assuming row 1 has headers
-        for (let i = 1; i < rows.length; i++) {
+        for (let i = 0; i < rows.length; i++) {
             const row = rows[i];
             const colB = row[1] ? row[1].trim() : '';
             const colC = row[2] ? row[2].trim() : '';
@@ -46,7 +47,7 @@ export async function fetchFilterAndExportDeliveries() {
             // Condition 2: Col C must be a pure number
             if (/^\d+$/.test(colC)) {
                 validOrders.push({
-                    sheetRow: i + 1, // Store the exact row number for later updates
+                    sheetRow: effectiveStart + i, // Store the exact 1-based row number for later updates
                     orderId: colC
                 });
             }
@@ -61,23 +62,70 @@ export async function fetchFilterAndExportDeliveries() {
 }
 
 /**
- * Update Col B for a specific row to "AI"
- * @param {number} sheetRow - The absolute row number in the sheet
+ * Find the latest row in Delivery_Tracker matching a given Order ID in Col C.
+ * Prefers a row where Col B is still blank.
+ * @param {string|number} orderId
+ * @returns {Promise<{sheetRow: number, colB: string}|null>}
  */
-export async function updateInvoiceStatus(sheetRow) {
+export async function findRowByOrderId(orderId) {
+    const target = String(orderId || '').trim();
+    if (!target) return null;
+
     try {
-        await sheets.spreadsheets.values.update({
+        const response = await sheets.spreadsheets.values.get({
             spreadsheetId: SPREADSHEET_ID,
-            range: `Delivery_Tracker!B${sheetRow}`,
-            valueInputOption: 'USER_ENTERED',
-            requestBody: {
-                values: [['AI']],
-            },
+            range: `'Delivery_Tracker'!B:C`,
         });
-        console.log(`✅ Sheet updated for Row ${sheetRow}: Col B set to "AI".`);
+        const rows = response.data.values || [];
+        let fallbackMatch = null;
+
+        // Scan bottom-up so the latest entry in the sheet is matched first
+        for (let i = rows.length - 1; i >= 1; i--) {
+            const colB = rows[i][0] ? rows[i][0].trim() : '';
+            const colC = rows[i][1] ? rows[i][1].trim() : '';
+            if (colC === target) {
+                if (colB === '') {
+                    return { sheetRow: i + 1, colB };
+                }
+                if (!fallbackMatch) {
+                    fallbackMatch = { sheetRow: i + 1, colB };
+                }
+            }
+        }
+        return fallbackMatch;
     } catch (error) {
-        console.error(`❌ Error updating Sheet for Row ${sheetRow}:`, error.message);
+        console.error(`❌ Error searching Sheet for Order ID ${target}:`, error.message);
+        return null;
     }
+}
+
+/**
+ * Update Col B for a specific row to "AI" (with retries)
+ * @param {number} sheetRow - The absolute row number in the sheet
+ * @param {string|number|null} [orderId=null] - Optional order ID for logging
+ */
+export async function updateInvoiceStatus(sheetRow, orderId = null) {
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+            await sheets.spreadsheets.values.update({
+                spreadsheetId: SPREADSHEET_ID,
+                range: `'Delivery_Tracker'!B${sheetRow}`,
+                valueInputOption: 'USER_ENTERED',
+                requestBody: {
+                    values: [['AI']],
+                },
+            });
+            console.log(`✅ Sheet updated for Row ${sheetRow}${orderId ? ` (Order ${orderId})` : ''}: Col B set to "AI".`);
+            return true;
+        } catch (error) {
+            console.error(`❌ Error updating Sheet for Row ${sheetRow} (attempt ${attempt}/${maxAttempts}):`, error.message);
+            if (attempt < maxAttempts) {
+                await new Promise(r => setTimeout(r, 1500));
+            }
+        }
+    }
+    return false;
 }
 
 /**

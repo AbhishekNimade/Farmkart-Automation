@@ -3,3 +3,4 @@ node_modules/
 .env
 auth.json
 order-booking-automation/config/google-service-account.json
+**/data/barcode_data.json

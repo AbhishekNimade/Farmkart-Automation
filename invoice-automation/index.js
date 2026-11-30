@@ -18,6 +18,7 @@ import {
     decrementPackaging,
     isFresh,
     normalizeProductName,
+    extractProductIdFromBarcode,
     getDefaultTtlMinutes
 } from './barcodeCache.js';
 
@@ -80,7 +81,8 @@ const recordAction = async (goal, selector, text) => {
 
     if (!noCache) {
         loadCache();
-        console.log(`🗄️ Barcode cache loaded (TTL: ${activeTtlMin} min${refreshCache ? ', --refresh-cache active' : ''}).`);
+        const ttlDesc = activeTtlMin > 0 ? `${activeTtlMin} min` : 'no-expiry';
+        console.log(`🗄️ Barcode cache loaded (TTL: ${ttlDesc}${refreshCache ? ', --refresh-cache active' : ''}).`);
     } else {
         console.log("🚫 Barcode cache disabled (--no-cache).");
     }
@@ -177,14 +179,19 @@ const recordAction = async (goal, selector, text) => {
     const waitForModalHidden = async (tab, maxWaitMs = 2500) => {
         const deadline = Date.now() + maxWaitMs;
         while (Date.now() < deadline) {
-            // Bootstrap 3 uses .modal.in, Bootstrap 4/5 uses .modal.show — check both + backdrop
-            const visibleModal = await tab.evaluate(() => {
-                const hasIn   = !!document.querySelector('.modal.in');
-                const hasShow = !!document.querySelector('.modal.show');
-                const hasBdp  = !!document.querySelector('.modal-backdrop');
-                return hasIn || hasShow || hasBdp ? 1 : 0;
+            const visibleCount = await tab.evaluate(() => {
+                const modals = Array.from(document.querySelectorAll('.modal.show, .modal.in, .modal'));
+                const anyModalVisible = modals.some(m => {
+                    const style = window.getComputedStyle(m);
+                    return style.display !== 'none' && style.visibility !== 'hidden' && m.offsetParent !== null;
+                });
+                const anyBackdrop = Array.from(document.querySelectorAll('.modal-backdrop')).some(b => {
+                    const style = window.getComputedStyle(b);
+                    return style.display !== 'none' && style.visibility !== 'hidden';
+                });
+                return anyModalVisible || anyBackdrop ? 1 : 0;
             }).catch(() => 0);
-            if (visibleModal === 0) return true;
+            if (visibleCount === 0) return true;
             await wait(150);
         }
         return false;
@@ -231,7 +238,7 @@ const recordAction = async (goal, selector, text) => {
 
     // Lazy-open inventoryTab only when a live check is actually needed
     let inventoryTab = null;
-    const ensureInventoryTab = async () => {
+    const ensureInventoryTab = async (directUrl = null) => {
         if (!inventoryTab || inventoryTab.isClosed()) {
             console.log("🗂️ Opening Inventory Tab for live check...");
             inventoryTab = await context.newPage();
@@ -243,9 +250,13 @@ const recordAction = async (goal, selector, text) => {
             });
         }
         await inventoryTab.bringToFront();
-        await inventoryTab.goto("https://kart.farm:8443/Farmkart/inventoryList.jsp", { waitUntil: "domcontentloaded" });
-        await inventoryTab.locator('input[type="search"], .dataTables_filter input, input[placeholder*="Search" i], input[aria-controls]').first()
-            .waitFor({ state: 'visible', timeout: 8000 }).catch(() => null);
+        if (directUrl) {
+            await inventoryTab.goto(directUrl, { waitUntil: "domcontentloaded" });
+        } else {
+            await inventoryTab.goto("https://kart.farm:8443/Farmkart/inventoryList.jsp", { waitUntil: "domcontentloaded" });
+            await inventoryTab.locator('input[type="search"], .dataTables_filter input, input[placeholder*="Search" i], input[aria-controls]').first()
+                .waitFor({ state: 'visible', timeout: 8000 }).catch(() => null);
+        }
         return inventoryTab;
     };
 
@@ -258,9 +269,10 @@ const recordAction = async (goal, selector, text) => {
         
         const transferBtnLoc = tab.locator(transferBtnSelector).filter({ visible: true }).first();
         if (await transferBtnLoc.count() > 0) {
+            await transferBtnLoc.scrollIntoViewIfNeeded().catch(() => null);
             await Promise.all([
                 tab.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => null),
-                transferBtnLoc.click()
+                transferBtnLoc.click({ timeout: 5000 }).catch(() => transferBtnLoc.click({ force: true }))
             ]);
         } else {
             const fallbackLoc = tab.locator(transferBtnSelector).first();
@@ -746,62 +758,69 @@ const recordAction = async (goal, selector, text) => {
 
                 const closeStockModal = async (tab) => {
                     await tab.bringToFront().catch(() => null);
+                    // Wait briefly so Bootstrap 3 fade-in transition finishes (prevents click being ignored mid-fade)
+                    await wait(300);
 
-                    // Strategy 1: Direct JavaScript click — works regardless of Bootstrap version (.in vs .show)
-                    // and bypasses Playwright visibility checks that can get confused with Bootstrap 3 modals
-                    const clickedViaJS = await tab.evaluate(() => {
-                        // Find any visible modal (Bootstrap 3: .modal.in, Bootstrap 4/5: .modal.show)
-                        const modal = document.querySelector('.modal.in') || document.querySelector('.modal.show') || document.querySelector('.modal[style*="display: block"]') || document.querySelector('.modal[style*="display:block"]');
-                        if (!modal) return false;
-                        // Look for Cancel/Close button inside modal-footer or modal body
-                        const allBtns = Array.from(modal.querySelectorAll('button, a.btn, input[type="button"]'));
-                        const cancelBtn = allBtns.find(b => /cancel|close/i.test(b.textContent || b.value || ''));
-                        if (cancelBtn) {
-                            cancelBtn.click();
-                            return true;
+                    const btnSelector = [
+                        '.modal.in button:has-text("Cancel")',
+                        '.modal.show button:has-text("Cancel")',
+                        '.modal.in a:has-text("Cancel")',
+                        '.modal.show a:has-text("Cancel")',
+                        '.modal button:has-text("Cancel")',
+                        '.modal a:has-text("Cancel")',
+                        '.modal input[value*="Cancel" i]',
+                        '.modal.in button[data-dismiss="modal"]',
+                        '.modal.show button[data-dismiss="modal"]',
+                        '.modal button.close',
+                        'div.modal-footer button:has-text("Close")'
+                    ].join(', ');
+
+                    for (let attempt = 1; attempt <= 2; attempt++) {
+                        const closeBtn = tab.locator(btnSelector).filter({ visible: true }).first();
+                        if (await closeBtn.count() > 0) {
+                            await closeBtn.scrollIntoViewIfNeeded().catch(() => null);
+                            await closeBtn.click({ force: true, timeout: 2000 }).catch(() => null);
                         }
-                        // Fallback: try data-dismiss="modal" attribute (Bootstrap standard)
-                        const dismissBtn = modal.querySelector('[data-dismiss="modal"]');
-                        if (dismissBtn) {
-                            dismissBtn.click();
-                            return true;
-                        }
-                        return false;
-                    }).catch(() => false);
-
-                    if (clickedViaJS) {
-                        await waitForModalHidden(tab, 2500);
-                    }
-
-                    // Check if modal is still showing after JS click
-                    const stillOpen = await tab.evaluate(() => {
-                        return !!(document.querySelector('.modal.in') || document.querySelector('.modal.show') || document.querySelector('.modal-backdrop'));
-                    }).catch(() => false);
-
-                    if (stillOpen) {
-                        // Strategy 2: Escape key fallback
-                        console.log('⚠️ Modal still open after JS click — trying Escape key...');
-                        await tab.keyboard.press('Escape').catch(() => null);
-                        await waitForModalHidden(tab, 2000);
-                    }
-
-                    // Strategy 3: Remove backdrop via JS as last resort
-                    const stillOpenFinal = await tab.evaluate(() => {
-                        return !!(document.querySelector('.modal.in') || document.querySelector('.modal.show') || document.querySelector('.modal-backdrop'));
-                    }).catch(() => false);
-
-                    if (stillOpenFinal) {
-                        console.log('⚠️ Modal still open — force-removing backdrop via JS...');
+                        // Also trigger native DOM click + jQuery Bootstrap modal('hide') if available
                         await tab.evaluate(() => {
-                            document.querySelectorAll('.modal-backdrop').forEach(el => el.remove());
-                            document.querySelectorAll('.modal.in, .modal.show').forEach(el => {
-                                el.classList.remove('in', 'show');
-                                el.style.display = 'none';
+                            const visibleModals = Array.from(document.querySelectorAll('.modal')).filter(m => {
+                                const s = window.getComputedStyle(m);
+                                return s.display !== 'none' && s.visibility !== 'hidden';
                             });
-                            document.body.classList.remove('modal-open');
+                            for (const modal of visibleModals) {
+                                const btns = modal.querySelectorAll('button, a, input[type="button"]');
+                                for (const b of btns) {
+                                    const txt = (b.innerText || b.value || '').trim().toLowerCase();
+                                    if (txt === 'cancel' || txt === 'close' || b.getAttribute('data-dismiss') === 'modal' || b.classList.contains('close')) {
+                                        b.click();
+                                        break;
+                                    }
+                                }
+                            }
+                            if (window.jQuery) {
+                                try { window.jQuery('.modal').modal('hide'); } catch (_) { }
+                            }
                         }).catch(() => null);
-                        await wait(300);
+
+                        if (await waitForModalHidden(tab, 1500)) {
+                            return true;
+                        }
+                        await tab.keyboard.press('Escape').catch(() => null);
                     }
+
+                    // Final hard cleanup if Bootstrap animation/backdrop still stuck
+                    await tab.evaluate(() => {
+                        document.querySelectorAll('.modal').forEach(m => {
+                            m.style.display = 'none';
+                            m.classList.remove('in', 'show');
+                            m.setAttribute('aria-hidden', 'true');
+                        });
+                        document.querySelectorAll('.modal-backdrop').forEach(b => b.remove());
+                        document.body.classList.remove('modal-open');
+                        document.body.style.paddingRight = '';
+                    }).catch(() => null);
+                    await wait(150);
+                    return true;
                 };
 
                 const extractAllPrintBarcodes = async (tab) => {
@@ -827,9 +846,25 @@ const recordAction = async (goal, selector, text) => {
                     return candidates;
                 };
 
-                const runLivePhase2And3 = async ({ knownBarcode = null, forceRefreshBarcode = false, forceTransfer = false } = {}) => {
-                    await ensureInventoryTab();
-                    let isExactInventoryMatch = await searchAndOpenHistory(inventoryTab, productName);
+                const openProductHistoryPage = async (targetName, knownProdId = null) => {
+                    if (knownProdId) {
+                        const directUrl = `https://kart.farm:8443/Farmkart/inventoryProductUpdate.jsp?productId=${encodeURIComponent(knownProdId)}`;
+                        console.log(`⚡ Opening product history directly via ID ${knownProdId}...`);
+                        const activeTab = await ensureInventoryTab(directUrl);
+                        const stockBtn = activeTab.locator('button:has-text("Stock Location"), .btn-primary:has-text("Stock Location")').filter({ visible: true }).first();
+                        const hasStockBtn = await stockBtn.waitFor({ state: 'visible', timeout: 6000 }).then(() => true).catch(() => false);
+                        if (hasStockBtn) {
+                            return true;
+                        }
+                        console.log(`⚠️ Direct productId URL did not load Stock Location button. Falling back to inventory search...`);
+                    }
+                    const activeTab = await ensureInventoryTab();
+                    return await searchAndOpenHistory(activeTab, targetName);
+                };
+
+                const runLivePhase2And3 = async ({ knownBarcode = null, knownProdId = null, forceRefreshBarcode = false, forceTransfer = false } = {}) => {
+                    const derivedId = knownProdId || productId || extractProductIdFromBarcode(knownBarcode);
+                    let isExactInventoryMatch = await openProductHistoryPage(productName, derivedId);
 
                     // ==========================================
                     // PHASE 2: STOCK VERIFICATION (PACKAGING)
@@ -992,10 +1027,14 @@ const recordAction = async (goal, selector, text) => {
                                 beforePackagingQty: packagingQty,
                             };
 
-                            // Re-search the product after transfer to refresh context and stock counts
-                            console.log(`⌨️ Re-searching for "${productName}" to verify updated Packaging stock...`);
-                            await inventoryTab.goto("https://kart.farm:8443/Farmkart/inventoryList.jsp", { waitUntil: "domcontentloaded" });
-                            isExactInventoryMatch = await searchAndOpenHistory(inventoryTab, productName);
+                            // Refresh history page after transfer to verify updated Packaging stock
+                            console.log(`🔄 Refreshing history for "${productName}" to verify updated Packaging stock...`);
+                            if (derivedId) {
+                                isExactInventoryMatch = await openProductHistoryPage(productName, derivedId);
+                            } else {
+                                await inventoryTab.goto("https://kart.farm:8443/Farmkart/inventoryList.jsp", { waitUntil: "domcontentloaded" });
+                                isExactInventoryMatch = await searchAndOpenHistory(inventoryTab, productName);
+                            }
                             console.log("🔄 Looping back to re-verify stock quantity...");
                         }
                     }
@@ -1290,6 +1329,7 @@ const recordAction = async (goal, selector, text) => {
                     if (hasValidBarcode) {
                         knownCachedBarcode = cachedEntry.barcode.trim();
                     }
+                    const knownCachedProdId = cachedEntry?.productId || extractProductIdFromBarcode(knownCachedBarcode);
                     const fresh = cachedEntry ? isFresh(cachedEntry, activeTtlMin) : false;
                     const cachedPkgQty = cachedEntry ? (Number(cachedEntry.packagingQty) || 0) : 0;
                     const enoughStock = cachedEntry && cachedPkgQty >= netQty;
@@ -1315,6 +1355,7 @@ const recordAction = async (goal, selector, text) => {
                         liveChecks++;
                         liveResult = await runLivePhase2And3({
                             knownBarcode: knownCachedBarcode,
+                            knownProdId: knownCachedProdId,
                             forceRefreshBarcode: refreshCache || !hasValidBarcode
                         });
                         cleanBarcode = liveResult.primaryBarcode;

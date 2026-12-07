@@ -4,3 +4,4 @@ node_modules/
 auth.json
 order-booking-automation/config/google-service-account.json
 **/data/barcode_data.json
+print-automation/output/*.pdf

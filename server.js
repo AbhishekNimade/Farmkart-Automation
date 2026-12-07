@@ -282,6 +282,17 @@ io.on("connection", (socket) => {
     runScript(scriptPath, args, socket);
   });
 
+  // ── PRINT AUTOMATION (isolated — do not mix with other handlers) ──
+  socket.on("start-print", (data) => {
+    const scriptPath = path.join(__dirname, "print-automation", "index.js");
+    const args = ["--auto"];
+
+    if (data.startRow) args.push("--startRow", data.startRow);
+    if (data.limit && parseInt(data.limit) > 0) args.push("--limit", data.limit);
+
+    runScript(scriptPath, args, socket);
+  });
+
   socket.on("stop-process", () => {
     if (activeProcess) {
       activeProcess.kill();

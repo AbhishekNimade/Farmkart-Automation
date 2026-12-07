@@ -1043,9 +1043,9 @@ const recordAction = async (goal, selector, text) => {
                         r => !r.warehouse.toLowerCase().includes('packaging') && (parseInt(r.qty, 10) || 0) > 0
                     );
 
-                    // Reuse valid cached barcode after stock check/transfer if not forcing refresh
-                    if (!forceRefreshBarcode && !refreshCache && !noCache && knownBarcode && knownBarcode.length >= 3) {
-                        console.log(`⚡ Reusing cached barcode after stock check/transfer: [${knownBarcode}]`);
+                    // Reuse valid cached barcode after stock check if no transfer happened and not forcing refresh
+                    if (!forceRefreshBarcode && !refreshCache && !noCache && transferAttempts === 0 && knownBarcode && knownBarcode.length >= 3) {
+                        console.log(`⚡ Reusing cached barcode after stock check: [${knownBarcode}]`);
                         return {
                             primaryBarcode: knownBarcode,
                             candidateBarcodes: [knownBarcode],
@@ -1277,24 +1277,37 @@ const recordAction = async (goal, selector, text) => {
                     console.log(`⌨️ Matching Qty Dropdown to Net Qty (${netQty})...`);
 
                     if (await qtySelectLoc.count() > 0) {
-                        try {
-                            const targetQtyStr = String(netQty);
-                            const targetQtyIntStr = String(Math.floor(netQty));
+                        const targetQtyStr = String(netQty);
+                        const targetQtyIntStr = String(Math.floor(netQty));
 
-                            await qtySelectLoc.selectOption({ label: targetQtyStr }).catch(async () => {
-                                await qtySelectLoc.selectOption({ label: targetQtyIntStr }).catch(async () => {
-                                    await qtySelectLoc.selectOption({ value: targetQtyStr }).catch(async () => {
-                                        await qtySelectLoc.selectOption({ value: targetQtyIntStr });
-                                    });
-                                });
-                            });
+                        const qtyOptions = await qtySelectLoc.evaluate(el =>
+                            Array.from(el.options).map(o => ({
+                                value: (o.value || '').trim(),
+                                label: (o.textContent || '').trim()
+                            }))
+                        ).catch(() => []);
+
+                        const matchedOpt = qtyOptions.find(o =>
+                            o.label === targetQtyStr ||
+                            o.label === targetQtyIntStr ||
+                            o.value === targetQtyStr ||
+                            o.value === targetQtyIntStr
+                        );
+
+                        if (matchedOpt) {
+                            await qtySelectLoc.selectOption(matchedOpt.value, { timeout: 3000 });
                             console.log(`✅ Selected Qty Option: ${netQty}`);
-                        } catch (e) {
+                        } else {
+                            const numericOpts = qtyOptions
+                                .map(o => parseFloat(o.label || o.value))
+                                .filter(n => !isNaN(n) && n > 0);
+                            const maxAvail = numericOpts.length > 0 ? Math.max(...numericOpts) : 0;
+                            console.log(`⚠️ Qty '${netQty}' not available in Dropdown (max available: ${maxAvail}).`);
                             if (failOnEmptyExpiry) {
-                                throw new Error(`CACHED_QTY_UNAVAILABLE (${netQty})`);
+                                throw new Error(`CACHED_QTY_UNAVAILABLE (required=${netQty}, maxAvailable=${maxAvail})`);
                             }
-                            console.log(`⚠️ Match for Qty '${netQty}' not found in Dropdown. Picking first available...`);
-                            await qtySelectLoc.selectOption({ index: 1 }).catch(() => null);
+                            console.log(`⚠️ Picking first available Qty as fallback...`);
+                            await qtySelectLoc.selectOption({ index: 1 }, { timeout: 3000 }).catch(() => null);
                         }
                     } else if (await qtyInputLoc.count() > 0) {
                         await qtyInputLoc.fill(String(netQty));

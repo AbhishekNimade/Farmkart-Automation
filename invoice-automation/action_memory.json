@@ -4,66 +4,6 @@
       "goal": "generate_invoice",
       "selector": "button[type=\"submit\"]:has-text(\"Generate Invoice\"), button.btn-primary:has-text(\"Generate Invoice\")",
       "text": "Generate Invoice",
-      "timestamp": "2026-12-04T03:59:58.454Z"
-    },
-    {
-      "goal": "login",
-      "selector": "button:has-text(\"Login\")",
-      "text": "Login",
-      "timestamp": "2026-12-04T04:13:14.068Z"
-    },
-    {
-      "goal": "generate_invoice",
-      "selector": "button[type=\"submit\"]:has-text(\"Generate Invoice\"), button.btn-primary:has-text(\"Generate Invoice\")",
-      "text": "Generate Invoice",
-      "timestamp": "2026-12-04T04:18:49.437Z"
-    },
-    {
-      "goal": "generate_invoice",
-      "selector": "button[type=\"submit\"]:has-text(\"Generate Invoice\"), button.btn-primary:has-text(\"Generate Invoice\")",
-      "text": "Generate Invoice",
-      "timestamp": "2026-12-04T04:19:19.126Z"
-    },
-    {
-      "goal": "login",
-      "selector": "button:has-text(\"Login\")",
-      "text": "Login",
-      "timestamp": "2026-12-04T04:20:32.561Z"
-    },
-    {
-      "goal": "generate_invoice",
-      "selector": "button[type=\"submit\"]:has-text(\"Generate Invoice\"), button.btn-primary:has-text(\"Generate Invoice\")",
-      "text": "Generate Invoice",
-      "timestamp": "2026-12-04T04:22:18.860Z"
-    },
-    {
-      "goal": "generate_invoice",
-      "selector": "button[type=\"submit\"]:has-text(\"Generate Invoice\"), button.btn-primary:has-text(\"Generate Invoice\")",
-      "text": "Generate Invoice",
-      "timestamp": "2026-12-04T04:22:50.008Z"
-    },
-    {
-      "goal": "generate_invoice",
-      "selector": "button[type=\"submit\"]:has-text(\"Generate Invoice\"), button.btn-primary:has-text(\"Generate Invoice\")",
-      "text": "Generate Invoice",
-      "timestamp": "2026-12-04T04:23:17.515Z"
-    },
-    {
-      "goal": "generate_invoice",
-      "selector": "button[type=\"submit\"]:has-text(\"Generate Invoice\"), button.btn-primary:has-text(\"Generate Invoice\")",
-      "text": "Generate Invoice",
-      "timestamp": "2026-12-04T04:23:45.837Z"
-    },
-    {
-      "goal": "generate_invoice",
-      "selector": "button[type=\"submit\"]:has-text(\"Generate Invoice\"), button.btn-primary:has-text(\"Generate Invoice\")",
-      "text": "Generate Invoice",
-      "timestamp": "2026-12-04T04:24:15.563Z"
-    },
-    {
-      "goal": "generate_invoice",
-      "selector": "button[type=\"submit\"]:has-text(\"Generate Invoice\"), button.btn-primary:has-text(\"Generate Invoice\")",
-      "text": "Generate Invoice",
       "timestamp": "2026-12-04T04:24:42.831Z"
     },
     {
@@ -299,6 +239,66 @@
       "selector": "button[type=\"submit\"]:has-text(\"Generate Invoice\"), button.btn-primary:has-text(\"Generate Invoice\")",
       "text": "Generate Invoice",
       "timestamp": "2026-12-07T03:54:14.622Z"
+    },
+    {
+      "goal": "login",
+      "selector": "button:has-text(\"Login\")",
+      "text": "Login",
+      "timestamp": "2026-12-07T07:39:07.988Z"
+    },
+    {
+      "goal": "login",
+      "selector": "button:has-text(\"Login\")",
+      "text": "Login",
+      "timestamp": "2026-12-07T07:50:29.658Z"
+    },
+    {
+      "goal": "generate_invoice",
+      "selector": "button[type=\"submit\"]:has-text(\"Generate Invoice\"), button.btn-primary:has-text(\"Generate Invoice\")",
+      "text": "Generate Invoice",
+      "timestamp": "2026-12-07T07:51:26.237Z"
+    },
+    {
+      "goal": "login",
+      "selector": "button:has-text(\"Login\")",
+      "text": "Login",
+      "timestamp": "2026-12-07T10:24:28.865Z"
+    },
+    {
+      "goal": "generate_invoice",
+      "selector": "button[type=\"submit\"]:has-text(\"Generate Invoice\"), button.btn-primary:has-text(\"Generate Invoice\")",
+      "text": "Generate Invoice",
+      "timestamp": "2026-12-07T10:25:00.347Z"
+    },
+    {
+      "goal": "generate_invoice",
+      "selector": "button[type=\"submit\"]:has-text(\"Generate Invoice\"), button.btn-primary:has-text(\"Generate Invoice\")",
+      "text": "Generate Invoice",
+      "timestamp": "2026-12-07T10:25:30.196Z"
+    },
+    {
+      "goal": "generate_invoice",
+      "selector": "button[type=\"submit\"]:has-text(\"Generate Invoice\"), button.btn-primary:has-text(\"Generate Invoice\")",
+      "text": "Generate Invoice",
+      "timestamp": "2026-12-07T10:25:59.075Z"
+    },
+    {
+      "goal": "generate_invoice",
+      "selector": "button[type=\"submit\"]:has-text(\"Generate Invoice\"), button.btn-primary:has-text(\"Generate Invoice\")",
+      "text": "Generate Invoice",
+      "timestamp": "2026-12-07T10:26:39.810Z"
+    },
+    {
+      "goal": "login",
+      "selector": "button:has-text(\"Login\")",
+      "text": "Login",
+      "timestamp": "2026-12-08T04:30:38.773Z"
+    },
+    {
+      "goal": "generate_invoice",
+      "selector": "button[type=\"submit\"]:has-text(\"Generate Invoice\"), button.btn-primary:has-text(\"Generate Invoice\")",
+      "text": "Generate Invoice",
+      "timestamp": "2026-12-08T04:31:05.907Z"
     }
   ]
 }

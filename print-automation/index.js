@@ -10,7 +10,7 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import minimist from 'minimist';
-import { fetchPrintableOrders } from './sheets.js';
+import { fetchPrintableOrders, markOrderAsYes } from './sheets.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, '../order-booking-automation/.env') });
@@ -18,12 +18,13 @@ dotenv.config({ path: path.join(__dirname, '../order-booking-automation/.env') }
 // ── CLI args ────────────────────────────────────────────────
 const argv = minimist(process.argv.slice(2), {
   boolean: ['auto'],
-  string : ['startRow', 'limit'],
+  string : ['startRow', 'limit', 'copies'],
 });
 
 const AUTO_MODE  = argv.auto;
 const START_ROW  = parseInt(argv.startRow || '1', 10);
 const LIMIT      = argv.limit ? parseInt(argv.limit, 10) : Infinity;
+const COPIES     = Math.max(1, parseInt(argv.copies || '2', 10));
 
 // ── Config ───────────────────────────────────────────────────
 const BASE_URL       = 'https://kart.farm:8443/Farmkart';
@@ -64,10 +65,10 @@ async function ensureLogin(page, forceFresh = false) {
 }
 
 // ── Print a single order via Chrome --kiosk-printing ──────────
-async function printOrder(page, orderId, customerName) {
+async function printOrder(page, orderId, customerName, copies = 2) {
   try {
     const url = INVOICE_URL(orderId);
-    console.log(`\n🖨️  Printing Order ${orderId} (${customerName || ''})`);
+    console.log(`\n🖨️  Printing Order ${orderId} (${customerName || ''}) — ${copies} copies`);
     console.log(`   → Opening: ${url}`);
 
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
@@ -84,25 +85,31 @@ async function printOrder(page, orderId, customerName) {
     await page.waitForSelector('table, .invoice-container, body', { timeout: 15000 });
     await sleep(1000);
 
-    // Scroll down and click the "Print Invoice" button (kiosk-printing skips dialog)
+    // Scroll down and click "Print Invoice" for each copy (kiosk-printing skips dialog)
     const printBtn = page.locator(
       'button:has-text("Print Invoice"), input[type="button"][value*="Print"], input[type="submit"][value*="Print"], a:has-text("Print Invoice")'
     ).first();
 
-    if ((await printBtn.count()) > 0) {
+    const hasBtn = (await printBtn.count()) > 0;
+    if (hasBtn) {
       await printBtn.scrollIntoViewIfNeeded();
       await sleep(300);
-      console.log('👆 Clicking "Print Invoice" button (kiosk-printing)...');
-      await printBtn.click();
     } else {
-      console.log('⚠️ "Print Invoice" button not found — triggering window.print() directly...');
-      await page.evaluate(() => window.print());
+      console.log('⚠️ "Print Invoice" button not found — will use window.print() directly...');
     }
 
-    // Allow print job to spool to OS printer queue
-    await sleep(1500);
+    for (let copy = 1; copy <= copies; copy++) {
+      console.log(`🖨️  Sending Copy ${copy}/${copies} for Order ${orderId}...`);
+      if (hasBtn) {
+        await printBtn.click();
+      } else {
+        await page.evaluate(() => window.print());
+      }
+      // Allow print job to spool to OS printer queue before next copy
+      await sleep(1500);
+    }
 
-    console.log(`✅ PRINTED Order ${orderId} successfully.`);
+    console.log(`✅ PRINTED Order ${orderId} (${copies} copies) successfully.`);
     return { success: true };
 
   } catch (err) {
@@ -118,6 +125,8 @@ async function main() {
   console.log('═══════════════════════════════════════════');
   console.log(`  Start Row : ${START_ROW}`);
   console.log(`  Limit     : ${LIMIT === Infinity ? 'all' : LIMIT}`);
+  console.log(`  Copies    : ${COPIES} per order`);
+  console.log(`  Sheet     : Col B "AI" -> "Yes" after print (stops at blank)`);
   console.log(`  Mode      : Chrome --kiosk-printing (direct printer)`);
   console.log('═══════════════════════════════════════════\n');
 
@@ -170,10 +179,11 @@ async function main() {
   let printed = 0, failed = 0;
 
   for (const order of orders) {
-    const result = await printOrder(page, order.orderId, order.customerName);
+    const result = await printOrder(page, order.orderId, order.customerName, COPIES);
 
     if (result.success) {
       printed++;
+      await markOrderAsYes(order.sheetRow, order.orderId);
     } else {
       failed++;
     }
